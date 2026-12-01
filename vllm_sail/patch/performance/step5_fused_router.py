@@ -116,13 +116,18 @@ def install() -> None:
         return
 
     import functools
-    from weakref import ref
 
     import torch
     from vllm import envs as vllm_envs
     from vllm.forward_context import get_forward_context, is_forward_context_available
+
+    # PPU MODIFICATION: begin
+    from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
+        RoutingSimulatorRouter,
+    )
     from vllm.models.step5.nvidia import model
 
+    # PPU MODIFICATION: end
     from vllm_sail.models.step5.mega_moe import PPUStep5MegaMoEExperts
     from vllm_sail.models.step5.ops.fused_router import register_ops
     from vllm_sail.patch.utils import patch
@@ -136,23 +141,11 @@ def install() -> None:
         register_ops()
     original_forward = model.Step5MoE.forward
     original_load = model.Step5ForCausalLM.load_weights
-    original_init = model.Step5MoE.__init__
 
     if optimize_dispatch:
         from vllm_sail.models.step5 import mega_moe_dispatch
 
         mega_moe_dispatch.register_ops()
-
-        @patch(model.__name__, "Step5MoE.__init__", **meta)
-        @functools.wraps(original_init)
-        def init(self, *args, **kwargs):
-            original_init(self, *args, **kwargs)
-            # PPU MODIFICATION: begin — the opaque dispatch resolves the current layer.
-            experts = getattr(self.experts, "routed_experts", None)
-            if isinstance(experts, PPUStep5MegaMoEExperts):
-                experts._sail_shared_expert = ref(self.share_expert)
-                experts._sail_sequence_parallel = self.use_sequence_parallel
-            # PPU MODIFICATION: end
 
     @patch(model.__name__, "Step5ForCausalLM.load_weights", **meta)
     @functools.wraps(original_load)
@@ -192,6 +185,9 @@ def install() -> None:
             and bf16_weight.device == hidden_states.device
             and not self.enable_eplb
             and not vllm_envs.VLLM_BATCH_INVARIANT
+            # PPU MODIFICATION: begin
+            and not isinstance(router, RoutingSimulatorRouter)
+            # PPU MODIFICATION: end
             and router.scoring_func == "sigmoid"
             and router.top_k == 8
             and router.capture_fn is None

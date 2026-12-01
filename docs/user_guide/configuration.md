@@ -40,6 +40,7 @@ application in the allowlist.
 | `VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT` | `0` | Enable the optimized token-group quantization path |
 | `VLLM_SAIL_USE_TRITON_INT8_QUANT` | `1` | Use Triton dynamic per-token INT8 quantization |
 | `VLLM_DEEPEPLL_RECV_HOOK` | `1` | Use the deferred receive hook; `0` selects the event-based fallback |
+| `VLLM_SAIL_DEEPEP_LL_MAX_TOKENS` | `0` | Cap per-rank DeepEP LL buffers/workspaces and chunk larger batches; `0` uses `max_num_batched_tokens` |
 
 For example, to request the MoE DeepGEMM backend:
 
@@ -73,6 +74,19 @@ a real CUDA dispatch implementation, not just an operation schema or an
 unsupported-op stub. Its fused MTP kernel applies only to eligible batches;
 other batches use the existing Triton path. The new HGGC port still requires
 native build and device correctness verification before deployment.
+
+## Simulated MoE routing
+
+Set `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=fused_uniform_random` for PPU
+benchmarks: it generates Top8 distinct IDs for 352 experts with FP32 unit
+weights, requiring modular experts and native `_ppu_C.step5_uniform_random`.
+Other supported shapes use reference routing. Compare against `uniform_random`
+with the same modular backend. Disable microbatching (`--enable-dbo` off,
+`--ubatch-size 1`); direct graphs in `vllm bench forward` are unsupported.
+For distributed Step5 TP/EP runs, use `--moe-backend deep_gemm_mega_moe`
+to synchronize replicated BF16 tail routing.
+These strategies are only for profiling/benchmarks, not balanced assignments
+or valid inference outputs. Validate on hardware before reporting performance.
 
 ## Step5 configuration lifetime
 

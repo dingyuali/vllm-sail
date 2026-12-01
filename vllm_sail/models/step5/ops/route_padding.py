@@ -45,3 +45,33 @@ def mask_routes(ids, weights, padding, *, block=256, num_warps=4):
             enable_fp_fusion=False,
         )
     return out_ids, out_weights
+
+
+@triton.jit(do_not_specialize=["N", "phase"])
+def _remap_static_ids(
+    IDS,
+    REPLICA_TABLE,
+    OUT_IDS,
+    N,
+    phase,
+    TOP_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    valid = offsets < N
+    ids = tl.load(IDS + offsets, valid, other=-1)
+    mapped = (ids >= 0) & (ids < 352)
+    safe_ids = tl.where(mapped, ids, 0).to(tl.int32)
+    choice = ((offsets // TOP_K + phase) & 1).to(tl.int32)
+    physical = tl.load(REPLICA_TABLE + 2 * safe_ids + choice, valid & mapped, other=-1)
+    tl.store(OUT_IDS + offsets, physical, valid)
+
+
+def remap_static_ids(ids, replica_table, phase):
+    out = torch.empty_like(ids)
+    n = ids.numel()
+    if n:
+        _remap_static_ids[(triton.cdiv(n, 256),)](
+            ids, replica_table, out, n, phase, ids.shape[1], 256, num_warps=4
+        )
+    return out

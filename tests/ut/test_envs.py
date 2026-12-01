@@ -16,6 +16,7 @@ from vllm_sail import envs
 
 BOOL_DEFAULTS = {
     "STEP5_MEGA_MOE_OVERLAP": True,
+    "STEP5_TP_DENSE_FFN": False,
     "MEGA_MOE_ULTRA_EP": False,
     "FUSED_RMSNORM_QUANT": False,
     "USE_OPT_TOKEN_GROUP_QUANT": False,
@@ -59,6 +60,7 @@ INT_DEFAULTS = {
     "MEGA_MOE_ULTRA_EP_REDUNDANT_EXPERTS": 2,
     "KPOOL_MAX_DENSE_POOLS": 1 << 21,
     "STEP5_DSA_SCORE_MAX_BYTES": 1 << 30,
+    "DEEPEP_LL_MAX_TOKENS": 0,
 }
 BACKENDS = ("MOE_BACKEND", "DENSE_BACKEND")
 # String env vars with a non-None default.
@@ -164,6 +166,7 @@ def test_defaults_and_canonical_snapshot() -> None:
     expected["VLLM_GDN_DECODE_KERNEL"] = "auto"
     expected["VLLM_SAIL_FP8_LOAD_POLICY"] = None
     expected["VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND"] = "flashinfer"
+    expected["VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS"] = 0
     assert envs.snapshot() == expected
     assert set(envs.environment_variables) == set(expected)
     for suffix in (*BOOL_DEFAULTS, *INT_DEFAULTS, *BACKENDS, *STRING_DEFAULTS):

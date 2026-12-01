@@ -62,6 +62,11 @@ def _require(name: str, op: str) -> None:
         )
 
 
+def step5_uniform_random(ids, weights, generator, padding=None) -> None:
+    _require("_C", "step5_uniform_random")
+    torch.ops._ppu_C.step5_uniform_random(ids, weights, generator, padding)
+
+
 def ep_scatter_2_cuda(
     recv_x: torch.Tensor,
     recv_x_scale: torch.Tensor | None,

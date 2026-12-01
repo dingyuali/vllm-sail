@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_ENABLE_MOE_MARLIN: bool = False
     VLLM_SAIL_MEGA_MOE_MMA_TYPE: str = "fp8xmxfp4"
     VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP: bool = True
+    VLLM_SAIL_STEP5_TP_DENSE_FFN: bool = False
     VLLM_SAIL_MEGA_MOE_ULTRA_EP: bool = False
     VLLM_SAIL_MEGA_MOE_ULTRA_EP_MIN_TOKENS: int = 256
     VLLM_SAIL_MEGA_MOE_ULTRA_EP_REDUNDANT_EXPERTS: int = 2
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_STEP5_FUSED_SWA_DECODE: bool = True
     VLLM_SAIL_STEP5_INDEXER_PER_TOKEN: bool = True
     VLLM_SAIL_STEP5_FUSE_DP_COORDINATION: bool = False
+    VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS: int = 0
     VLLM_SAIL_STEP5_DSA_SELECTOR_PPU: bool = False
     VLLM_SAIL_STEP5_DSA_SELECTOR_FUSED_SORT: bool = True
     VLLM_SAIL_STEP5_DSA_PREFILL_PPU: bool = False
@@ -83,6 +85,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_FUSED_NORM_ROPE_ATTN: bool = False
     VLLM_SAIL_PPU_KV_MXFP8: bool = False
     VLLM_SAIL_PPU_KV_NVFP4: bool = False
+    VLLM_SAIL_DEEPEP_LL_MAX_TOKENS: int = 0
     VLLM_DEEPEPLL_RECV_HOOK: bool = True
     VLLM_GDN_DECODE_KERNEL: str = "auto"
 
@@ -110,8 +113,10 @@ if TYPE_CHECKING:
     VLLM_PPU_STEP5_QKNORM_ROPE_CACHEKV: bool = True
     VLLM_PPU_STEP5_FUSED_ROUTER: bool = True
     VLLM_PPU_STEP5_FUSED_SWA_DECODE: bool = True
+    VLLM_PPU_STEP5_TP_DENSE_FFN: bool = False
     VLLM_PPU_STEP5_INDEXER_PER_TOKEN: bool = True
     VLLM_PPU_STEP5_FUSE_DP_COORDINATION: bool = False
+    VLLM_PPU_STEP5_STATIC_REDUNDANT_EXPERTS: int = 0
     VLLM_PPU_STEP5_DSA_SELECTOR_PPU: bool = False
     VLLM_PPU_STEP5_DSA_SELECTOR_FUSED_SORT: bool = True
     VLLM_PPU_STEP5_DSA_PREFILL_PPU: bool = False
@@ -276,6 +281,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # by the CUDA-free manifest; this flag cannot supply those kernels.
     "VLLM_SAIL_ENABLE_MOE_MARLIN": _bool("VLLM_SAIL_ENABLE_MOE_MARLIN", False),
     "VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP": _bool("VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP", True),
+    "VLLM_SAIL_STEP5_TP_DENSE_FFN": _bool("VLLM_SAIL_STEP5_TP_DENSE_FFN", False),
     "VLLM_SAIL_MEGA_MOE_ULTRA_EP": _bool("VLLM_SAIL_MEGA_MOE_ULTRA_EP", False),
     "VLLM_SAIL_MEGA_MOE_ULTRA_EP_MIN_TOKENS": _int(
         "VLLM_SAIL_MEGA_MOE_ULTRA_EP_MIN_TOKENS", 256
@@ -339,6 +345,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v0", STEP5_DSA_SCORE_DECODE_MODES
     ),
     "VLLM_SAIL_STEP5_JOINT_PREPARE": _bool("VLLM_SAIL_STEP5_JOINT_PREPARE", True),
+    "VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS": lambda: int(
+        _choice("VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS", "0", ("0", "32"))()
+    ),
     # per_row stays the default; the new selector is opt-in only.
     "VLLM_SAIL_STEP5_DSA_SELECTOR_PPU": _bool(
         "VLLM_SAIL_STEP5_DSA_SELECTOR_PPU", False
@@ -414,6 +423,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 selects an event-based fallback that is also a simpler debugging
     # baseline for overlap issues.
     "VLLM_DEEPEPLL_RECV_HOOK": _bool("VLLM_DEEPEPLL_RECV_HOOK", True),
+    # Per-rank DeepEP low-latency token capacity. 0 sizes the RDMA buffer and
+    # batched expert workspaces by max_num_batched_tokens; a positive value
+    # caps both and splits larger MoE batches into collective chunks.
+    "VLLM_SAIL_DEEPEP_LL_MAX_TOKENS": _int("VLLM_SAIL_DEEPEP_LL_MAX_TOKENS", 0),
     # -- Profiling (opt-in; see vllm_sail/profiling/) ------------------------
     "VLLM_SAIL_NVTX_PROFILE": _bool(
         "VLLM_SAIL_NVTX_PROFILE",

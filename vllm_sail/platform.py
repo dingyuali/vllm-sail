@@ -236,12 +236,29 @@ class PPUPlatform(NvmlCudaPlatform):
         This is the sanctioned hook for platform-specific config defaults, and
         it is why none of these settings needs a patch.
         """
+        if vllm_config.parallel_config.use_ubatching:
+            from vllm_sail.registry.simulated_router import uniform_simulation_enabled
+
+            if uniform_simulation_enabled():
+                raise ValueError(
+                    "SAIL uniform routing simulation does not support microbatching. "
+                    "Disable --enable-dbo and set --ubatch-size 1."
+                )
+
         # Registering PPU custom ops here (rather than at plugin import) keeps
         # the registration after torch and the platform are both initialised.
         from vllm_sail import ops  # noqa: F401
         from vllm_sail.models.deepseek_v41.config import normalize_expert_dtype
 
         normalize_expert_dtype(vllm_config)
+        from vllm_sail.models.step5.expert_layout import validate_static_experts_config
+
+        if validate_static_experts_config(
+            vllm_config
+        ) and not cls.has_device_capability(89):
+            raise ValueError(
+                "Static Step5 experts require PPU compute capability >= 8.9"
+            )
 
         if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe":
             from vllm_sail import envs as sail_envs

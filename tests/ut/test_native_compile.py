@@ -26,6 +26,64 @@ def _run(argv: list[str], *, env: dict[str, str] | None = None) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_step5_uniform_bounded_forces_two_host_rejections(tmp_path):
+    compiler = _tool("c++")
+    header = ROOT / "csrc/plugin/step5/step5_uniform_bounded.h"
+    assert header.is_file()
+    source, binary = tmp_path / "bounded.cpp", tmp_path / "bounded"
+    source.write_text(
+        r"""#include "step5_uniform_bounded.h"
+#include <cassert>
+#include <vector>
+struct Forced {
+  mutable std::vector<uint64_t> calls;
+  uint32_t operator()(uint64_t sequence) const {
+    calls.push_back(sequence);
+    return calls.size() == 1 ? 0u : UINT32_MAX;
+  }
+};
+int main() {
+  uint32_t cases = 0;
+  for (uint32_t n = 345; n <= 352; ++n)
+    for (uint32_t token : {0u, (1u << 28) - 1})
+      for (uint32_t slot : {0u, 7u}) {
+        uint32_t threshold = (0u - n) % n;
+        for (uint32_t value : {0u, threshold - 1, threshold, UINT32_MAX}) {
+          Forced draw;
+          auto result = step5_uniform_router::bounded(value, n, token, slot, draw);
+          if (value < (1ull << 32) % n) {
+            assert(draw.calls.size() == 2);
+            assert(draw.calls[0] == ((1ull << 63) | (1ull << 32) | (8ull * token + slot)));
+            assert(draw.calls[1] == ((1ull << 63) | (2ull << 32) | (8ull * token + slot)));
+            assert(result == UINT32_MAX % n);
+          } else {
+            assert(draw.calls.empty());
+            assert(result == value % n);
+          }
+          ++cases;
+        }
+      }
+  assert(cases == 128);
+}
+"""
+    )
+    _run(
+        [
+            compiler,
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(header.parent),
+            str(source),
+            "-o",
+            str(binary),
+        ]
+    )
+    _run([str(binary)])
+
+
 def _write_native_sdk_stubs(sdk: Path) -> None:
     """Headers ppu_compat.h takes directly on the HG toolchain."""
     sdk.mkdir(exist_ok=True)

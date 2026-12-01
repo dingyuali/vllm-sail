@@ -193,6 +193,8 @@ def _should_use_bf16_linear(
     bf16_env: bool,
     bias: bool,
     n: int = 64,
+    x_cuda: bool = True,
+    weight_cuda: bool = True,
 ) -> bool:
     if bf16_env:
         monkeypatch.setenv("VLLM_SAIL_DENSE_BF16_DEEPGEMM", "1")
@@ -200,9 +202,13 @@ def _should_use_bf16_linear(
         monkeypatch.delenv("VLLM_SAIL_DENSE_BF16_DEEPGEMM", raising=False)
         monkeypatch.delenv("VLLM_PPU_DENSE_BF16_DEEPGEMM", raising=False)
     platform = platform_double(chip)
-    x = types.SimpleNamespace(dtype="bf16", is_contiguous=lambda: True)
+    x = types.SimpleNamespace(dtype="bf16", is_cuda=x_cuda, is_contiguous=lambda: True)
     weight = types.SimpleNamespace(
-        dtype="bf16", dim=lambda: 2, shape=(n, 16), is_contiguous=lambda: True
+        dtype="bf16",
+        is_cuda=weight_cuda,
+        dim=lambda: 2,
+        shape=(n, 16),
+        is_contiguous=lambda: True,
     )
     fn = extract(
         DEEP_GEMM_PATH,
@@ -215,7 +221,30 @@ def _should_use_bf16_linear(
             "is_ppu_15": lambda: platform.is_device_capability((8, 9)),
         },
     )
-    return bool(fn(x, weight, object() if bias else None))
+    return fn(x, weight, object() if bias else None)
+
+
+@pytest.mark.parametrize(
+    ("x_cuda", "weight_cuda", "expected"),
+    [
+        (False, False, False),
+        (False, True, False),
+        (True, False, False),
+        (True, True, True),
+    ],
+)
+def test_bf16_dense_requires_cuda_operands(monkeypatch, x_cuda, weight_cuda, expected):
+    assert (
+        _should_use_bf16_linear(
+            monkeypatch,
+            "890p",
+            bf16_env=True,
+            bias=False,
+            x_cuda=x_cuda,
+            weight_cuda=weight_cuda,
+        )
+        is expected
+    )
 
 
 # ===========================================================================

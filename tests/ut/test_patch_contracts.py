@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import functools
 import inspect
+import re
 from copy import deepcopy
 
 import pytest
@@ -865,6 +866,16 @@ def test_every_unresolved_installation_has_a_feature_contract():
         # Sparse providers, consumers, owned targets and opt-in retries are
         # exercised in test_step5_sparse_cases.py.
         ("profiling/step5_sparse.py", "_install_one", "module_name", "attribute"),
+        # The borrowed wrapper resolves these calls to upstream's unittest.mock.patch.
+        *(
+            (
+                "patch/_upstream/simulated_router_graphs.py",
+                "__call__",
+                repr(target),
+                "lambda *args, **kwargs: None",
+            )
+            for target in ("gc.collect", "torch.accelerator.empty_cache")
+        ),
         # V1/V2 runner module paths come from the caller's literal loop;
         # covered by test_layerwise_nvtx.py.
         (
@@ -894,6 +905,31 @@ def test_declared_targets_and_calls_fit_pinned_source(upstream_source_root):
     hooks.extend(registry_alias_hooks(hooks))
     problems = target_problems(upstream_source_root, hooks)
     assert not problems, "\n".join(problems)
+
+
+@pytest.mark.upstream_source
+def test_simulated_router_capture_bodies_match_pin_except_rng_registration(
+    upstream_source_root,
+):
+    path = PATCH_ROOT / "_upstream/simulated_router_graphs.py"
+    source = path.read_text()
+    unmodified = re.sub(
+        r"^[ \t]*# PPU MODIFICATION: begin\n.*?^[ \t]*# PPU MODIFICATION: end\n",
+        "",
+        source,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    targets = (
+        "vllm.compilation.cuda_graph.CUDAGraphWrapper.__call__",
+        "vllm.compilation.breakable_cudagraph.BreakableCUDAGraphCapture._begin_segment",
+        "vllm.v1.worker.gpu.cudagraph_utils.CudaGraphManager.capture",
+    )
+    for body, target in zip(ast.parse(unmodified).body[-3:], targets, strict=True):
+        original = resolve_symbol(upstream_source_root, target).node
+        for node in (body, original):
+            if docstring := ast.get_docstring(node):
+                node.body[0].value.value = docstring
+        assert ast.dump(body) == ast.dump(original), target
 
 
 @pytest.mark.upstream_source

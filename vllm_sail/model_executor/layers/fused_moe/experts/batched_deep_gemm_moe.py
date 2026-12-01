@@ -1051,9 +1051,28 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
         return (weight_key, activation_key) in SUPPORTED_W_A
 
     @staticmethod
+    def is_supported_config(
+        cls: type[mk.FusedMoEExperts],
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+        activation_format: mk.FusedMoEActivationFormat,
+    ) -> tuple[bool, str | None]:
+        if moe_config.activation == MoEActivation.SWIGLUSTEP and (
+            weight_key is not None
+            or activation_key is not None
+            or moe_config.in_dtype != torch.bfloat16
+        ):
+            return False, "kernel supports SWIGLUSTEP only for unquantized BF16"
+        return mk.FusedMoEExperts.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
+
+    @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation in [
             MoEActivation.SILU,
+            MoEActivation.SWIGLUSTEP,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
             MoEActivation.SITU,
         ]
@@ -1286,16 +1305,28 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
                 a1q, w1, workspace1, expert_num_tokens, expected_m
             )
 
-            a2q = silu_mul_deep_gemm(
-                workspace1,
-                expert_num_tokens,
-                swiglu_limit=self.gemm1_clamp_limit,
-                alpha=self.gemm1_alpha,
-                beta=self.gemm1_beta,
-                is_situ=(activation == MoEActivation.SITU),
-                situ_beta=self.activation_situ_beta,
-                situ_linear_beta=self.activation_situ_linear_beta,
-            )
+            if activation == MoEActivation.SWIGLUSTEP:
+                a2q = _resize_cache(
+                    workspace2,
+                    (E, max_num_tokens, self.adjust_N_for_activation(N, activation)),
+                )
+                self.activation(
+                    activation,
+                    a2q,
+                    workspace1,
+                    valid_token_counts=expert_num_tokens,
+                )
+            else:
+                a2q = silu_mul_deep_gemm(
+                    workspace1,
+                    expert_num_tokens,
+                    swiglu_limit=self.gemm1_clamp_limit,
+                    alpha=self.gemm1_alpha,
+                    beta=self.gemm1_beta,
+                    is_situ=(activation == MoEActivation.SITU),
+                    situ_beta=self.activation_situ_beta,
+                    situ_linear_beta=self.activation_situ_linear_beta,
+                )
 
             bf16_m_grouped_gemm_nt_masked(
                 a2q, w2, output, expert_num_tokens, expected_m

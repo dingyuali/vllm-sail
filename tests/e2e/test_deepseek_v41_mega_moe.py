@@ -174,6 +174,7 @@ def test_step5_bf16_runner_accepts_local_padding(
     runner = mega_moe.PPUStep5BF16MoERunner.__new__(mega_moe.PPUStep5BF16MoERunner)
     torch.nn.Module.__init__(runner)
     runner.sequence_parallel = sequence_parallel
+    runner.moe_config = SimpleNamespace(is_sequence_parallel=False)
     x = torch.ones(3, 16, device="cuda", dtype=torch.bfloat16)
     mask = torch.tensor([False, False, True], device="cuda")
     original = SimpleNamespace(
@@ -253,7 +254,9 @@ def test_step5_bf16_runner_aligns_dp_dispatch_sizes(
     runner = mega_moe.PPUStep5BF16MoERunner.__new__(mega_moe.PPUStep5BF16MoERunner)
     torch.nn.Module.__init__(runner)
     runner.sequence_parallel = True
-    runner.moe_config = SimpleNamespace(sp_size=1, pcp_size=1, use_ep=True)
+    runner.moe_config = SimpleNamespace(
+        sp_size=1, pcp_size=1, use_ep=True, is_sequence_parallel=False
+    )
     with override_forward_context(original):
         if raises:
             with pytest.raises(RuntimeError, match="tail-layer compute failed"):

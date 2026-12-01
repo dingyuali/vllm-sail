@@ -62,6 +62,23 @@ def test_real_config_and_full_routes(selector, config):
     assert selector.validate_environment(json.loads(ENVIRONMENT.read_text())) is False
 
 
+@pytest.mark.parametrize(
+    "changed,mode",
+    [
+        ("csrc/plugin/step5/step5_uniform_router.hg", "full"),
+        ("vllm_sail/registry/simulated_router.py", "subset"),
+    ],
+)
+def test_simulated_router_runs_only_on_890p(selector, config, changed, mode):
+    test_file = "tests/e2e/kernels/test_step5_uniform_native.py"
+    selection = selector.select_tests(config, [changed], **OPTIONS)
+    routes = selector.route_tests(config, selection["test_ids"])
+    assert [g["board"] for g in routes["groups"] if test_file in g["files"]] == [
+        "ppu15"
+    ]
+    assert selection["mode"] == mode
+
+
 @pytest.fixture
 def discovered_config(config):
     config["test_catalog"] = []

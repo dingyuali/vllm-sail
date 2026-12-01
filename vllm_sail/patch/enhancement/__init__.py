@@ -31,6 +31,7 @@ from vllm_sail.patch.enhancement import online_quantization_dtype  # noqa: F401
 from vllm_sail.patch.enhancement import quant_keys  # noqa: F401
 from vllm_sail.patch.enhancement import tuned_config_lookup  # noqa: F401
 from vllm_sail.patch.enhancement import models  # noqa: F401
+from vllm_sail.patch.enhancement import simulated_router_graphs
 from vllm_sail.patch.enhancement import mxfp4
 from vllm_sail.patch.enhancement import step5_kv_transfer_mooncake
 from vllm_sail.patch.enhancement import residual  # noqa: F401
@@ -43,6 +44,7 @@ fused_moe_ppu.install()
 mega_moe.install()
 mxfp4.install()
 step5_kv_transfer_mooncake.install()
+simulated_router_graphs.install()
 
 # After generic quantization adapters, before runtime calls consume tuned configs.
 from vllm_sail.patch.enhancement import triton_moe  # noqa: F401

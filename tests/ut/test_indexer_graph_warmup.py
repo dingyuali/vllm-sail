@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Short-context eager warmup must initialize the captured indexer path."""
 
+from functools import wraps
 from types import SimpleNamespace as NS
 
 import pytest
@@ -8,10 +9,19 @@ import pytest
 from tests.support.modules import load_patch
 
 
-@pytest.fixture(params=["v1", "v2"])
+@pytest.fixture(params=["v1", "v2", "v2_uniform"])
 def harness(modules, patch_utils_module, request):
+    uniform = request.param == "v2_uniform"
     state = NS(
-        ppu=True, capturing=False, ready=False, calls=0, fail=False, max_seq_len=1
+        ppu=True,
+        capturing=False,
+        ready=False,
+        calls=0,
+        fail=False,
+        max_seq_len=1,
+        uniform=uniform,
+        uniform_calls=0,
+        inference=False,
     )
 
     class Query:
@@ -69,8 +79,30 @@ def harness(modules, patch_utils_module, request):
     class Manager:
         capture = Runner._warmup_and_capture
 
-    modules("torch", cuda=NS(is_current_stream_capturing=lambda: state.capturing))
+    def inference_mode():
+        def decorate(fn):
+            @wraps(fn)
+            def wrapped(*args, **kwargs):
+                state.inference = True
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    state.inference = False
+
+            return wrapped
+
+        return decorate
+
+    modules(
+        "torch",
+        cuda=NS(is_current_stream_capturing=lambda: state.capturing),
+        inference_mode=inference_mode,
+    )
     modules("vllm.platforms", current_platform=NS(is_ppu=lambda: state.ppu))
+    modules(
+        "vllm.envs",
+        VLLM_MOE_ROUTING_SIMULATION_STRATEGY="uniform_random" if uniform else "",
+    )
     modules(
         "vllm.forward_context",
         get_forward_context=lambda: NS(
@@ -80,6 +112,17 @@ def harness(modules, patch_utils_module, request):
     modules("vllm.models.deepseek_v4.attention", DeepseekV4Indexer=Indexer)
     modules("vllm.v1.worker.gpu_model_runner", GPUModelRunner=Runner)
     modules("vllm.v1.worker.gpu.cudagraph_utils", CudaGraphManager=Manager)
+    original_capture = Manager.capture
+
+    @inference_mode()
+    def uniform_capture(self):
+        assert state.inference
+        state.uniform_calls += 1
+        return original_capture(self)
+
+    modules(
+        "vllm_sail.patch._upstream.simulated_router_graphs", capture=uniform_capture
+    )
     relative = "vllm_sail/patch/enhancement/models/deepseek_v4_graph_warmup.py"
     load_patch(relative)
     runner = (
@@ -95,6 +138,8 @@ def test_short_context_projection_is_ready_before_capture(harness):
     runner._warmup_and_capture()
     assert state.ready
     assert state.calls == 2
+    assert state.uniform_calls == int(state.uniform)
+    assert not state.inference
     run()
     assert state.calls == 2  # ordinary short-context inference stays cheap
 

@@ -61,6 +61,7 @@ def install() -> None:
 
 def _install_step5():
     from copy import copy
+    from weakref import ref
 
     import torch
     from vllm.config import set_current_vllm_config
@@ -77,14 +78,49 @@ def _install_step5():
         PPUStep5MegaMoEExperts,
     )
 
+    from vllm_sail import envs as sail_envs
+    from vllm_sail.models.step5.expert_layout import sync_static_metadata
+
     original = mega_moe.Step5MegaMoE
     original_sp = model._step5_use_sequence_parallel
+    original_moe_init = model.Step5MoE.__init__
+    original_load_weights = model.Step5Model.load_weights
+    optimize_dispatch = current_platform.is_device_capability(89) and (
+        sail_envs.VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP
+        or sail_envs.VLLM_SAIL_MEGA_MOE_ULTRA_EP
+    )
     metadata = dict(
         reason="Step5 needs SAIL MegaMoE and stage-local sequence parallelism for PP.",
         affected_versions=_AFFECTED,
         remove_when="Step5 exposes out-of-tree MegaMoE experts and enables stage-local SP with PP.",
     )
     patch(mega_moe.__name__, "Step5MegaMoEExperts", **metadata)(PPUStep5MegaMoEExperts)
+
+    @patch(model.__name__, "Step5MoE.__init__", **metadata)
+    def _step5_moe_init(self, vllm_config, prefix=""):
+        original_moe_init(self, vllm_config, prefix)
+        if sail_envs.VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS:
+            sync_static_metadata(self)
+        if optimize_dispatch:
+            # PPU MODIFICATION: begin — the opaque dispatch resolves the current layer.
+            experts = getattr(self.experts, "routed_experts", None)
+            if isinstance(experts, PPUStep5MegaMoEExperts):
+                experts._sail_shared_expert = ref(self.share_expert)
+                experts._sail_sequence_parallel = self.use_sequence_parallel
+            # PPU MODIFICATION: end
+
+    @patch(model.__name__, "Step5Model.load_weights", **metadata)
+    def _step5_load_weights(self, weights):
+        loaded = original_load_weights(self, weights)
+        if sail_envs.VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS:
+            from vllm_sail.models.step5.static_experts import (
+                Step5StaticReplicaRoutedExperts,
+            )
+
+            for module in self.modules():
+                if isinstance(module, Step5StaticReplicaRoutedExperts):
+                    module.validate_loaded_weights()
+        return loaded
 
     @patch(model.__name__, "_step5_use_sequence_parallel", **metadata)
     def _step5_use_sequence_parallel(vllm_config):
@@ -145,10 +181,23 @@ def _install_step5():
         fallback.kernel_config.moe_backend = "auto"
         kwargs.pop("activation_clamp")
         sequence_parallel = kwargs.pop("sequence_parallel", False)
-        kwargs["is_sequence_parallel"] = False
+        parallel = vllm_config.parallel_config
+        kwargs["is_sequence_parallel"] = (
+            sequence_parallel
+            and parallel.all2all_backend == "deepep_low_latency"
+            and parallel.use_sequence_parallel_moe
+        )
         kwargs["quant_config"] = None
+        static = sail_envs.VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS != 0
+        if static:
+            from vllm_sail.models.step5.static_experts import (
+                bind_static_router,
+                static_bf16_kwargs,
+            )
+
+            kwargs.update(static_bf16_kwargs(kwargs))
         with set_current_vllm_config(fallback):
-            return FusedMoEFactory(
+            runner = FusedMoEFactory(
                 **kwargs,
                 reduce_results=True,
                 router_logits_dtype=torch.float32,
@@ -156,3 +205,4 @@ def _install_step5():
                 runner_args={"sequence_parallel": sequence_parallel},
                 skip_padding=False,
             )
+        return bind_static_router(runner) if static else runner
