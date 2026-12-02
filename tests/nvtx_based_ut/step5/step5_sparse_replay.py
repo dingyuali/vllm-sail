@@ -1177,7 +1177,10 @@ def _direct(torch, case, geo, work, backend, views, args):
         spec=dict(rpb=geo["rpb"], heads=geo["heads"]),
     )
     oracle = direct_cpu_oracle(data, list(range(rows)))
-    tile = 128
+    recorded_tile = case["scalars"].get("tile", 128)
+    tile = recorded_tile if backend == "direct_mtp" else 128
+    if tile not in (64, 128):
+        raise Unsupported("Direct MTP requires a 64- or 128-region tile")
     from vllm.triton_utils import triton
 
     tiles = math.ceil(capacity / tile)
@@ -1235,12 +1238,19 @@ def _direct(torch, case, geo, work, backend, views, args):
         kernel = sparse_attention_opt._direct_scores_resident
         config.update(HOIST=True, SPLIT=True)
         if backend == "direct_mtp":
-            if not soft_fp8.DirectScoresLaunch._mtp_eligible(launch_args):
+            # Admission checks the upstream launch shape. Tile 64 is a
+            # specialization of the v2 kernel selected after admission.
+            upstream_args = (*launch_args[:26], 128, *launch_args[27:])
+            if not soft_fp8.DirectScoresLaunch._mtp_eligible(upstream_args):
                 raise Unsupported(
                     "Direct MTP admission failed; no baseline substitution"
                 )
             grid = (workers, rows)
             config["GUARD_MTP"] = True
+            if tile == 64:
+                config.update(num_warps=2, HEAD_MAJOR=True)
+            elif rows == 128 and capacity > 128:
+                config["HEAD_MAJOR"] = True
         else:
             grid = (workers * rows,)
     else:

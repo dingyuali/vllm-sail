@@ -60,8 +60,79 @@ def install() -> None:
         # PPU MODIFICATION: end
 
     from vllm.models.step5.nvidia import sparse_attention
-    from vllm.models.step5.nvidia.ops import attention_gate
+    from vllm.models.step5.nvidia.ops import attention_gate, swa_decode
     from vllm.triton_utils import triton
+
+    original_swa = swa_decode.swa_decode_gated
+
+    @patch(
+        swa_decode.__name__,
+        "swa_decode_gated",
+        reason="Use a 256-token KV tile for PPU M890 Step5 MTP verification.",
+        affected_versions=">=0.33.0,<0.34.0",
+        remove_when="Upstream tunes the PPU Step5 MTP SWA shape.",
+    )
+    @functools.wraps(original_swa)
+    def swa_decode_gated(
+        query,
+        key_cache,
+        value_cache,
+        block_table,
+        seq_lens,
+        gate,
+        output,
+        *,
+        scale,
+        window,
+        query_len,
+        splits,
+        pack=1,
+    ):
+        if (
+            query_len == 4
+            and window == 512
+            and splits == pack == 1
+            and query.shape == (64, 16, 192)
+            and key_cache.shape[1:] == value_cache.shape[1:] == (64, 1, 192)
+            and query.dtype
+            == key_cache.dtype
+            == value_cache.dtype
+            == output.dtype
+            == torch.bfloat16
+            and query.stride(-1)
+            == key_cache.stride(-1)
+            == value_cache.stride(-1)
+            == output.stride(-1)
+            == 1
+            and block_table.stride(-1) == 1
+            and current_platform.has_device_capability(89)
+        ):
+            from vllm_sail.models.step5.ops.swa_decode import run_mtp_swa
+
+            return run_mtp_swa(
+                query,
+                key_cache,
+                value_cache,
+                block_table,
+                seq_lens,
+                gate,
+                output,
+                scale,
+            )
+        return original_swa(
+            query,
+            key_cache,
+            value_cache,
+            block_table,
+            seq_lens,
+            gate,
+            output,
+            scale=scale,
+            window=window,
+            query_len=query_len,
+            splits=splits,
+            pack=pack,
+        )
 
     original_gate = attention_gate.headwise_sigmoid_gate
 

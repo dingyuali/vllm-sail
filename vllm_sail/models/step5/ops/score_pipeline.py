@@ -218,6 +218,21 @@ class LayerScorePlan:
         self.heads = 4 if self.next_n == 2 else query.shape[2]
         self.group_rows = 64 // self.heads
         self.compact = _layer_compact(query, starts, self.regions, self.heads, mode)
+        # Large G1/H4 batches provide enough spans to cover the device without
+        # reloading each span's query and weights in 32 region workers.
+        # This compact producer packs raw E4M3 bytes and writes unit scales.
+        self.unit_scales_h4 = (
+            self.compact
+            and groups == 1
+            and self.heads == 4
+            and self.rows >= 4096
+            and self.regions <= 8192
+        )
+        self.grid_cap = 16 if self.unit_scales_h4 else 32
+        # The large tile reuses each K page across 32 rows. Smaller batches
+        # keep 16 rows per span to provide enough independent work.
+        if self.unit_scales_h4 and self.rows >= 8192 and self.regions >= 4096:
+            self.group_rows = 32
         self.key = (
             _layer_runtime_key(runtime),
             groups,
@@ -491,7 +506,10 @@ class LayerScoreContext:
                     heads,
                     plan.next_n,
                     group_rows=plan.group_rows,
+                    grid_cap=plan.grid_cap,
+                    warps=4 if plan.group_rows == 32 else 2,
                     groups=self.groups,
+                    unit_scales_h4=plan.unit_scales_h4,
                 ).view(self.groups, rows, regions)
                 _STATS["layer_compact_launches"] += 1
             else:
@@ -637,7 +655,7 @@ def grouped_enabled():
 
 def packed_spans(starts, chunk_rows, group_rows):
     """Split by request and chunk; tail groups keep only real rows, owner 0 is valid."""
-    if group_rows not in (4, 8, 16) or isinstance(group_rows, bool):
+    if group_rows not in (4, 8, 16, 32) or isinstance(group_rows, bool):
         raise ValueError("unsupported grouped rows")
     starts, chunk_rows = tuple(starts), tuple(chunk_rows)
     if (

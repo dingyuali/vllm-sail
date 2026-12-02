@@ -942,6 +942,31 @@ class DirectScoresLaunch(ByteFP8Launch):
                 return self._submit(baseline, args, kwargs, "direct_baseline")
             converted = (args[0].view(torch.uint8), *args[1:])
             if guarded_mtp:
+                tuned_workers = 0
+                if (
+                    args[21] == 8
+                    and args[23] >= 8192
+                    and kwargs.get("num_warps", 4) == 4
+                ):
+                    if grid == (2, 64) and args[22] in (2048, 1179648):
+                        tuned_workers = 4
+                    elif grid == (1, 96) and args[22] == 1179648:
+                        tuned_workers = 2
+                if tuned_workers:
+                    # Keep the 128-region write boundary while using smaller
+                    # MMA tiles for M890's interleaved decode histories.
+                    source = (*args[:26], 64, tuned_workers, *args[28:])
+                    return self._submit(
+                        self._resident_kernel()[(tuned_workers, grid[1])],
+                        (converted[0], *source[1:]),
+                        dict(kwargs, num_warps=2, GUARD_MTP=True, HEAD_MAJOR=True),
+                        "direct_mtp",
+                        source,
+                    )
+                if grid[1] == 128 and args[23] > args[26]:
+                    # This M890 row count benefits from head-major MMA when
+                    # the score buffer can span more than one region tile.
+                    kwargs = dict(kwargs, HEAD_MAJOR=True)
                 return self._submit(
                     self._resident_kernel()[grid],
                     converted,

@@ -82,6 +82,38 @@
         "test_ids": ["mxfp8-emulation"]
       },
       {
+        "id": "step5-stable-topk-python",
+        "paths": [
+          "vllm_sail/models/step5/ops/selector_decode.py",
+          "vllm_sail/models/step5/ops/selector_v2.py"
+        ],
+        "test_ids": ["step5-stable-topk"]
+      },
+      {
+        "id": "step5-prefill-score-v2-python",
+        "paths": [
+          "vllm_sail/models/step5/ops/score_pipeline.py",
+          "vllm_sail/models/step5/ops/sparse_attention_opt.py"
+        ],
+        "test_ids": ["step5-prefill-score-v2"]
+      },
+      {
+        "id": "step5-decode-score-v2-python",
+        "paths": [
+          "vllm_sail/models/step5/ops/soft_fp8.py",
+          "vllm_sail/models/step5/ops/sparse_attention_opt.py"
+        ],
+        "test_ids": ["step5-decode-score-v2"]
+      },
+      {
+        "id": "step5-swa-decode-python",
+        "paths": [
+          "vllm_sail/models/step5/ops/swa_decode.py",
+          "vllm_sail/patch/performance/step5_swa_decode.py"
+        ],
+        "test_ids": ["step5-swa-decode"]
+      },
+      {
         "id": "step5-uniform-router-python",
         "paths": ["vllm_sail/registry/simulated_router.py", "vllm_sail/patch/_upstream/simulated_router_graphs.py", "vllm_sail/patch/enhancement/simulated_router_graphs.py"],
         "test_ids": ["step5-uniform-router"]
@@ -114,6 +146,10 @@
     {"id": "numeric-pla", "test": "tests/e2e/kernels/test_pla_numeric.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.decode", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "norm-quant", "test": "tests/e2e/tier_b/test_norm_quant.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "selective-scan", "test": "tests/e2e/tier_b/test_selective_scan.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-stable-topk", "test": "tests/e2e/kernels/test_step5_stable_topk.py", "boards": ["ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-prefill-score-v2", "test": "tests/e2e/kernels/test_step5_prefill_score_v2.py", "boards": ["ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-decode-score-v2", "test": "tests/e2e/kernels/test_step5_decode_score_v2.py", "boards": ["ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-swa-decode", "test": "tests/e2e/kernels/test_step5_swa_decode.py", "boards": ["ppu15"], "requires": ["flash_attn_3", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "step5-uniform-router", "test": "tests/e2e/kernels/test_step5_uniform_native.py", "boards": ["ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}}
   ],
   "execution_profiles": {

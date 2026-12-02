@@ -1028,9 +1028,11 @@ def direct_mtp_matrix(
             old.backend != "direct_baseline"
             or new.backend != "direct_mtp"
             or not new.kwargs.get("GUARD_MTP")
-            or old.grid != new.grid
+            or old.grid[1] != new.grid[1]
         ):
-            raise AssertionError("MTP timing requires real v0/v2 on the original grid")
+            raise AssertionError(
+                "MTP timing requires real v0/v2 with the same row count"
+            )
         row = dict(
             case=spec,
             correctness=direct_check(data, old, new, oracle_samples),
