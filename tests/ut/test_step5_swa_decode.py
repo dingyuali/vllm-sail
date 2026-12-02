@@ -179,3 +179,71 @@ def test_fallback_gate_rejects_both_masks():
     with pytest.raises(ValueError, match="either active flags or decode slots"):
         gate_fn(attention, gate, mask, slot_mapping=mask)
     assert launches == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        "capability",
+        "dtype",
+        "rows",
+        "page",
+        "stride",
+        "window",
+        "mtp",
+        "splits",
+        "pack",
+    ],
+)
+def test_mtp_swa_kernel_dispatch(monkeypatch, change):
+    import sys
+
+    function = next(
+        node
+        for node in ast.walk(ast.parse(PATH.read_text()))
+        if isinstance(node, ast.FunctionDef) and node.name == "swa_decode_gated"
+    )
+    function.decorator_list = []
+    bf16 = object()
+    calls = []
+
+    def optimized(*args):
+        calls.append("optimized")
+
+    def fallback(*args, **kwargs):
+        calls.append("fallback")
+
+    module = "vllm_sail.models.step5.ops.swa_decode"
+    monkeypatch.setitem(sys.modules, module, SimpleNamespace(run_mtp_swa=optimized))
+    ns = {
+        "torch": SimpleNamespace(bfloat16=bf16),
+        "original_swa": fallback,
+        "current_platform": SimpleNamespace(
+            has_device_capability=lambda capability: capability == 89
+            and change != "capability"
+        ),
+    }
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(PATH), "exec"), ns)
+    q = SimpleNamespace(shape=(64, 16, 192), dtype=bf16, stride=lambda _: 1)
+    kv = SimpleNamespace(shape=(32, 64, 1, 192), dtype=bf16, stride=lambda _: 1)
+    table = SimpleNamespace(stride=lambda _: 1)
+    cfg = dict(scale=1.0, window=512, query_len=4, splits=1, pack=1)
+    if change == "dtype":
+        q.dtype = object()
+    elif change == "rows":
+        q.shape = (32, 16, 192)
+    elif change == "page":
+        kv.shape = (32, 32, 1, 192)
+    elif change == "stride":
+        table.stride = lambda _: 2
+    elif change in ("window", "mtp", "splits", "pack"):
+        key, value = {
+            "window": ("window", 256),
+            "mtp": ("query_len", 1),
+            "splits": ("splits", 2),
+            "pack": ("pack", 2),
+        }[change]
+        cfg[key] = value
+    ns["swa_decode_gated"](q, kv, kv, table, None, None, q, **cfg)
+    assert calls == ["optimized" if change is None else "fallback"]

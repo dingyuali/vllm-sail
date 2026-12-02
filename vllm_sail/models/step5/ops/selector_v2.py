@@ -70,6 +70,16 @@ def allocate(scores, topk):
     )
 
 
+def _use_decode_stabilization(rows, regions, k, sort, paged_prefill):
+    return (
+        not sort
+        and paged_prefill is None
+        and k == 512
+        and rows <= 128
+        and regions > 16384
+    )
+
+
 def select_regions(
     scores,
     current,
@@ -172,6 +182,13 @@ def select_regions(
             512,
             1024,
             triton.next_power_of_2(regions),
+        )
+        return output
+    if _use_decode_stabilization(rows, regions, k, sort, paged_prefill):
+        from .selector_decode import _stable_decode_regions
+
+        _stable_decode_regions[(rows,)](
+            scores, current, candidates, scratch, output, scores.stride(0), num_warps=8
         )
         return output
     page_kwargs = {}
