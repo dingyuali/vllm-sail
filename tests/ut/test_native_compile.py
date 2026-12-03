@@ -1080,3 +1080,40 @@ int main() {
     executable = tmp_path / "bf16_load"
     _run([compiler, "-std=c++20", str(unit), "-o", str(executable)])
     _run([str(executable)])
+
+
+def test_selector_sm80_policy_preserves_other_devices_and_fallbacks(tmp_path):
+    """Production selects verified SM80 ranges, preserving explicit threads/raw thresholds."""
+    unit = tmp_path / "selector_policy.cpp"
+    unit.write_text(
+        r"""
+#include "step5_dsa_selector_v2_policy.h"
+using namespace step5_selector;
+static_assert(sm80_eligible(8, 0, 8192, 512, false));
+static_assert(!sm80_eligible(8, 9, 8192, 512, false));
+static_assert(!sm80_eligible(9, 0, 8192, 512, false));
+static_assert(!sm80_eligible(8, 0, 8192, 512, true));
+static_assert(!sm80_eligible(8, 0, 32768, 512, false));
+static_assert(!sm80_eligible(8, 0, 512, 8, false));
+static_assert(!sm80_eligible(8, 0, 8192, 511, false));
+static_assert(!sm80_eligible(8, 0, 8192, 1025, false));
+static_assert(!sm80_use256(191, 8192, 0, true));
+static_assert(sm80_use256(192, 8192, 0, true));
+static_assert(!sm80_use256(999, 8192, 0, false));
+static_assert(sm80_use256(1000, 8192, 0, false));
+static_assert(!sm80_use256(384, 16384, 0, true));
+static_assert(!sm80_use256(4096, 8192, 1024, true));
+static_assert(sm80_use256(1, 8192, 256, true));
+""",
+        encoding="utf-8",
+    )
+    _run(
+        [
+            _tool("c++"),
+            "-std=c++20",
+            "-fsyntax-only",
+            "-I",
+            str(ROOT / "csrc/plugin/step5"),
+            str(unit),
+        ]
+    )

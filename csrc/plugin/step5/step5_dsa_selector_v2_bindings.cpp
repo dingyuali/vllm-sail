@@ -2,6 +2,8 @@
 // Private op registration and pre-launch safety checks; the standalone
 // experimental SO is not loaded.
 #include <ATen/MemoryOverlap.h>
+#include "libtorch_stable/torch_utils.h"
+#include "step5_dsa_selector_v2_policy.h"
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/all.h>
 #include <torch/library.h>
@@ -16,6 +18,8 @@ void step4_dsa_radix_select( \
 }
 DECLARE_SELECTOR(step4_dsa_w256)
 DECLARE_SELECTOR(step4_dsa_w1024)
+DECLARE_SELECTOR(step5_dsa_sm80_w256)
+DECLARE_SELECTOR(step5_dsa_sm80_w1024)
 #undef DECLARE_SELECTOR
 
 namespace {
@@ -56,6 +60,21 @@ void step5_selector_v2_dispatch(torch::Tensor const& scores, torch::Tensor const
   // zero-sized grid.
   TORCH_CHECK(scores.size(0) > 0 && scores.size(1) > 0,
               "use the Python wrapper for empty rows");
+  if (!packed && scores.size(2) >= 4096 && scores.size(2) <= 16384 &&
+      topk >= 512 && topk <= 1024) {
+    auto const* prop = get_device_prop();
+    if (step5_selector::sm80_eligible(prop->major, prop->minor,
+                                     scores.size(2), topk, packed)) {
+      bool const use256 = step5_selector::sm80_use256(
+          scores.size(0) * scores.size(1), scores.size(2), threads,
+          sorted_t.numel() > 0);
+      auto launch = use256 ? step5_dsa_sm80_w256::step4_dsa_radix_select
+                          : step5_dsa_sm80_w1024::step4_dsa_radix_select;
+      launch(scores, current, table, workspace, regions, starts,
+             region_block, page_size, topk, packed, sorted_t);
+      return;
+    }
+  }
   bool use256 = threads == 256 ||
       (threads == 0 && scores.size(0) * scores.size(1) >= 1000 && scores.size(2) <= 16384);
   auto launch = use256 ? step4_dsa_w256::step4_dsa_radix_select

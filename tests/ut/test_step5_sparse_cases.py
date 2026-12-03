@@ -1653,6 +1653,7 @@ def test_native_batch_selection_copy_is_not_attention_submission(sparse, monkeyp
                 stride.insert(0, step)
                 step *= size
             super().__init__(shape, tuple(stride), 0)
+            self.device = "cuda:0"
 
         def __getitem__(self, index):
             return self
@@ -1665,8 +1666,9 @@ def test_native_batch_selection_copy_is_not_attention_submission(sparse, monkeyp
 
     namespace = native_submission_namespace()
     namespace.update(
-        common_reason=lambda *a: None,
+        common_reason=lambda *a, **k: None,
         prefill_reason=lambda *a: None,
+        prefill_op_kind=lambda device: "prefill",
         compiled_op=lambda kind: lambda *a: calls.append(a),
         record_submission=lambda kind: None,
     )

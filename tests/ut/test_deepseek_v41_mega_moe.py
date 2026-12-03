@@ -8,6 +8,7 @@ import json
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from tests.support.modules import load_patch
@@ -30,6 +31,7 @@ _MEGAMOE_COMMON_APIS = (
     "get_symm_buffer_for_mega_moe",
     "mega_moe_pre_dispatch",
 )
+_INT8_APIS = ("int8_int8_mega_moe", "transform_weights_for_mega_moe")
 _MEGAMOE_MODE_APIS = {
     "mxf4xmxf4": ("fp4_fp4_mega_moe",),
     "fp8xmxfp4": ("fp8_fp4_mega_moe", "transform_weights_for_w4a8_mega_moe"),
@@ -273,6 +275,7 @@ def test_step5_enhancement_and_performance_install_together(
     modules(
         "vllm_sail.models.step5.ops.fused_router",
         _reduce_router_kernel=object(),
+        _independent_topk_sm80_kernel=object(),
         register_ops=lambda: None,
     )
     modules("vllm_sail.models.step5.mega_moe_dispatch", register_ops=lambda: None)
@@ -773,7 +776,7 @@ def test_megamoe_api_import_is_lazy_and_reports_missing_package(megamoe_api_modu
     "mode,missing",
     [
         (mode, api)
-        for mode, mode_apis in _MEGAMOE_MODE_APIS.items()
+        for mode, mode_apis in (_MEGAMOE_MODE_APIS | {"int8xint8": _INT8_APIS}).items()
         for api in (*_MEGAMOE_COMMON_APIS, *mode_apis)
     ],
 )
@@ -782,7 +785,10 @@ def test_megamoe_api_reports_missing_required_functions_and_allows_retry(
     megamoe_api_module, monkeypatch, mode, missing, noncallable
 ):
     module, calls = megamoe_api_module
-    required = (*_MEGAMOE_COMMON_APIS, *_MEGAMOE_MODE_APIS[mode])
+    required = (
+        *_MEGAMOE_COMMON_APIS,
+        *(_INT8_APIS if mode == "int8xint8" else _MEGAMOE_MODE_APIS[mode]),
+    )
     api = SimpleNamespace(**{name: lambda: None for name in required})
     if noncallable:
         setattr(api, missing, object())
@@ -799,8 +805,9 @@ def test_megamoe_api_reports_missing_required_functions_and_allows_retry(
     with pytest.raises(RuntimeError, match=missing):
         module.mega_moe_api(mode)
     setattr(api, missing, lambda: None)
-    assert module.mega_moe_api(mode) is api
-    assert module.mega_moe_api(mode) is api
+    resolved = module.mega_moe_api(mode)
+    assert (resolved._module if mode == "int8xint8" else resolved) is api
+    assert module.mega_moe_api(mode) is resolved
     assert calls == ["deep_gemm.mega", "deep_gemm.mega"]
 
 
@@ -821,6 +828,12 @@ def test_megamoe_api_reports_all_missing_functions(
 @pytest.mark.parametrize(
     "mode,hidden,intermediate,supported",
     [
+        ("int8xint8", 2048, 256, True),
+        ("int8xint8", 2560, 512, True),
+        ("int8xint8", 1536, 256, False),
+        ("int8xint8", 2304, 256, False),
+        ("int8xint8", 2048, 128, False),
+        ("int8xint8", 2048, 0, False),
         ("mxf4xmxf4", 2048, 64, True),
         ("mxf4xmxf4", 2560, 128, True),
         ("mxf4xmxf4", 512, 128, False),
@@ -846,6 +859,7 @@ def test_megamoe_geometry_matches_wheel_contract(
         current_platform=SimpleNamespace(
             is_ppu=lambda: True,
             has_device_capability=lambda capability, device_id: capability == 89,
+            get_device_capability=lambda device_id: SimpleNamespace(major=8, minor=0),
         ),
     )
     modules("vllm_sail.utils.deep_gemm", is_deep_gemm_supported=lambda: True)
@@ -891,10 +905,15 @@ def megamoe_platform_gate(modules):
         "vllm_sail.models.deepseek_v41.config",
         normalize_expert_dtype=lambda config: None,
     )
-    envs = modules("vllm_sail.envs", VLLM_SAIL_MEGA_MOE_MMA_TYPE="fp8xmxfp4")
+    envs = modules(
+        "vllm_sail.envs",
+        VLLM_SAIL_MEGA_MOE_MMA_TYPE="fp8xmxfp4",
+        VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS=False,
+    )
     modules(
         "vllm_sail.utils.deep_gemm_mega",
         check_mega_moe_supported=lambda *args: calls.append(args),
+        step5_uses_int8_w8a8=load_patch(_MEGAMOE_API).step5_uses_int8_w8a8,
     )
     modules(
         "torch",
@@ -904,7 +923,10 @@ def megamoe_platform_gate(modules):
     gate = function(
         "vllm_sail/platform.py",
         "PPUPlatform.apply_config_platform_defaults",
-        {"logger": SimpleNamespace(info_once=lambda *args: None)},
+        {
+            "logger": SimpleNamespace(info_once=lambda *args: None),
+            "_retarget_dense_draft_backend": lambda spec: None,
+        },
     )
     config = SimpleNamespace(
         kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
@@ -946,18 +968,19 @@ def test_megamoe_platform_gate_rejects_declared_non_fp4_experts(megamoe_platform
 @pytest.mark.parametrize("tokens", [0, 3])
 @pytest.mark.parametrize("with_shared", [False, True])
 @pytest.mark.parametrize(
-    "mode,activation",
+    "mode,sdk_mode,activation",
     [
-        ("mxf4xmxf4", "swiglu"),
-        ("fp8xmxfp4", "swiglu"),
-        ("mxf4xmxf4", "situ"),
-        ("fp8xmxfp4", "situ"),
-        ("bf16xmxfp4", "situ"),
+        ("mxf4xmxf4", "fp4xfp4", "swiglu"),
+        ("fp8xmxfp4", "fp8xfp4", "swiglu"),
+        ("mxf4xmxf4", "fp4xfp4", "situ"),
+        ("fp8xmxfp4", "fp8xfp4", "situ"),
+        ("bf16xmxfp4", "bf16xfp4", "situ"),
     ],
 )
 def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
-    tokens, with_shared, mode, activation
+    tokens, with_shared, mode, sdk_mode, activation
 ):
+    activation_name = activation
     calls = []
 
     class Tensor:
@@ -998,8 +1021,9 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         buf_topk_idx,
         buf_topk_weights,
         num_tokens,
+        *,
+        mma_type,
         group_size=32,
-        mma_type="mxf4xmxf4",
     ):
         assert (x, routed_ids, routed_weights) == (hidden, ids, weights)
         assert buf_x is buffer.x
@@ -1007,7 +1031,7 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         assert buf_topk_idx is buffer.topk_idx
         assert buf_topk_weights is buffer.topk_weights
         assert num_tokens == tokens
-        assert group_size == 32 and mma_type == mode
+        assert group_size == 32 and mma_type == sdk_mode
         calls.append("dispatch")
 
     def kernel(y, first, second, symm, **kwargs):
@@ -1020,7 +1044,26 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         calls.append("shared")
         return "shared-output"
 
-    api = SimpleNamespace(mega_moe_pre_dispatch=dispatch, **{kernel_name: kernel})
+    group = object()
+
+    def allocate(actual_group, experts, capacity, top_k, h, i, *, mma_type, activation):
+        assert (actual_group, experts, capacity, top_k, h, i) == (
+            group,
+            2,
+            4,
+            2,
+            5120,
+            128,
+        )
+        assert mma_type == sdk_mode and activation == activation_name
+        calls.append("allocate")
+        return buffer
+
+    api = SimpleNamespace(
+        mega_moe_pre_dispatch=dispatch,
+        get_symm_buffer_for_mega_moe=allocate,
+        **{kernel_name: kernel},
+    )
 
     def get_api(mma_type):
         assert mma_type == mode
@@ -1036,10 +1079,14 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
             float32="fp32",
             bfloat16="bf16",
             empty_like=lambda x, dtype: output,
+            cuda=SimpleNamespace(current_device=lambda: 0),
         ),
         "envs": SimpleNamespace(VLLM_MOE_SKIP_PADDING=False),
         "mega_moe_api": get_api,
+        "DEEP_GEMM_MMA_TYPES": load_patch(_MEGAMOE_API).DEEP_GEMM_MMA_TYPES,
+        "get_ep_group": lambda: SimpleNamespace(device_group=group),
     }
+    get_symm_buffer = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}.get_symm_buffer", ns)
     forward = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}.forward", ns)
     kernel_kwargs = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}._kernel_kwargs", {})
     expert = SimpleNamespace(
@@ -1047,7 +1094,12 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         _synchronize_first_launch=lambda: calls.append("sync"),
         capture_fn=lambda value: calls.append(("capture", value)),
         eplb_state=SimpleNamespace(logical_to_physical_map=None),
-        get_symm_buffer=lambda: buffer,
+        get_symm_buffer=lambda: get_symm_buffer(expert),
+        _symm_buffers={},
+        num_experts=2,
+        top_k=2,
+        hidden_size=5120,
+        intermediate_size=128,
         mma_type=mode,
         mma_format=SimpleNamespace(
             kernel=kernel_name,
@@ -1064,11 +1116,15 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
     assert calls == [
         "sync",
         ("capture", ids),
+        "allocate",
         ("dtype", "i32"),
         ("dtype", "fp32"),
         "dispatch",
         "kernel",
     ] + (["shared", "add-shared"] if with_shared else [])
+    assert expert.get_symm_buffer() is buffer
+    assert calls.count("allocate") == 1
+    assert expert.mma_type == mode
     expert.max_num_tokens = -1
     with pytest.raises(ValueError, match="exceeds capacity"):
         forward(expert, hidden, weights, ids)
@@ -1313,3 +1369,547 @@ def test_step5_trace_summary_counts_all_replays_not_only_first_changes(
     result = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert result["replay"] == {"checked": 2, "changed": 1}
     assert result["input_mutation"] == {"checked": 2, "changed": 0}
+
+
+def _int8_scheme(**weight_changes):
+    common = {"type": "int", "num_bits": 8, "symmetric": True}
+    return {
+        "weights": common | {"strategy": "channel", "dynamic": False} | weight_changes,
+        "input_activations": common | {"strategy": "token", "dynamic": True},
+    }
+
+
+@pytest.mark.parametrize("as_objects", [False, True])
+@pytest.mark.parametrize(
+    "changes,valid",
+    [
+        ({}, True),
+        ({"strategy": "tensor"}, False),
+        ({"dynamic": True}, False),
+        ({"symmetric": False}, False),
+        ({"num_bits": 4}, False),
+        ({"type": "float"}, False),
+    ],
+)
+def test_step5_int8_scheme_requires_channel_w8a8(as_objects, changes, valid):
+    module = load_patch(_MEGAMOE_API)
+    scheme = _int8_scheme(**changes)
+    if as_objects:
+        scheme = {k: SimpleNamespace(**v) for k, v in scheme.items()}
+    assert module.is_int8_w8a8_scheme(scheme) is valid
+    assert not module.is_int8_w8a8_scheme(None)
+
+
+@pytest.mark.parametrize("capability", [(8, 0), (8, 9), (9, 0), None])
+@pytest.mark.parametrize("ppu,deepgemm", [(True, True), (False, True), (True, False)])
+def test_step5_int8_hardware_gate_is_exact_sm80(
+    modules, monkeypatch, capability, ppu, deepgemm
+):
+    device_ids, calls = [], []
+
+    def get_capability(device_id):
+        device_ids.append(device_id)
+        return (
+            None
+            if capability is None
+            else SimpleNamespace(major=capability[0], minor=capability[1])
+        )
+
+    modules(
+        "vllm.platforms",
+        current_platform=SimpleNamespace(
+            is_ppu=lambda: ppu, get_device_capability=get_capability
+        ),
+    )
+    modules("vllm_sail.utils.deep_gemm", is_deep_gemm_supported=lambda: deepgemm)
+    module = load_patch(_MEGAMOE_API)
+    monkeypatch.setattr(module, "mega_moe_api", calls.append)
+    if capability == (8, 0) and ppu and deepgemm:
+        module.check_mega_moe_supported(
+            SimpleNamespace(index=3), 2048, 256, "int8xint8"
+        )
+        assert calls == ["int8xint8"]
+    else:
+        with pytest.raises(NotImplementedError, match="810E"):
+            module.check_mega_moe_supported(
+                SimpleNamespace(index=3), 2048, 256, "int8xint8"
+            )
+        assert not calls
+    assert device_ids == [3]
+
+
+@pytest.mark.parametrize("eplb,redundant", [(False, 0), (True, 0), (False, 1)])
+def test_step5_int8_platform_pins_mode_and_rejects_eplb(
+    megamoe_platform_gate, eplb, redundant
+):
+    gate, config, _, calls = megamoe_platform_gate
+    config.model_config.hf_text_config = SimpleNamespace(
+        model_type="step5", hidden_size=2048, moe_intermediate_size=256
+    )
+    config.quant_config = SimpleNamespace(
+        get_name=lambda: "compressed-tensors",
+        quant_format="int-quantized",
+        target_scheme_map={"Linear": _int8_scheme()},
+    )
+    config.parallel_config.enable_eplb = eplb
+    config.parallel_config.eplb_config = SimpleNamespace(
+        num_redundant_experts=redundant
+    )
+    if eplb or redundant:
+        with pytest.raises(ValueError, match="does not support EPLB"):
+            gate(None, config)
+        assert not calls
+    else:
+        gate(None, config)
+        assert calls == [(("cuda", 0), 2048, 256, "int8xint8")]
+
+
+@pytest.mark.parametrize("mode", ["fp8xmxfp4", "int8xint8"])
+def test_step5_dense_mtp_skips_inherited_megamoe_gate(megamoe_platform_gate, mode):
+    gate, target, envs, calls = megamoe_platform_gate
+    target.model_config.hf_text_config = SimpleNamespace(
+        model_type="step5", hidden_size=2048, moe_intermediate_size=256
+    )
+    target.quant_config = SimpleNamespace(
+        get_name=lambda: "compressed-tensors",
+        quant_format="int-quantized",
+        target_scheme_map={"Linear": _int8_scheme()},
+    )
+    target.parallel_config.enable_eplb = False
+    target.parallel_config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE = mode
+    draft_model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(
+            model_type="step5_mtp", hidden_size=2048, moe_intermediate_size=256
+        )
+    )
+    target.speculative_config = SimpleNamespace(draft_model_config=draft_model_config)
+    gate(None, target)
+
+    # Match the upstream replacement of just model_config for the MTP draft.
+    draft = SimpleNamespace(**(vars(target) | {"model_config": draft_model_config}))
+    draft.attention_config = SimpleNamespace()
+    gate(None, draft)
+
+    assert calls == [(("cuda", 0), 2048, 256, "int8xint8")]
+    assert draft.kernel_config is target.kernel_config
+    assert target.kernel_config.moe_backend == "deep_gemm_mega_moe"
+    assert draft.attention_config.flash_attn_max_num_splits_for_cuda_graph == 0
+
+
+def test_step5_int8_not_selected_for_unrelated_checkpoint(megamoe_platform_gate):
+    gate, config, envs, calls = megamoe_platform_gate
+    config.model_config.hf_text_config = SimpleNamespace(
+        model_type="other", hidden_size=2048
+    )
+    envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE = "int8xint8"
+    with pytest.raises(ValueError, match="requires a Step5 INT8 W8A8 checkpoint"):
+        gate(None, config)
+    assert not calls
+    config.kernel_config.moe_backend = "auto"
+    del envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE
+    gate(None, config)
+    assert not calls
+
+
+class _MegaTensor:
+    def __init__(self, values):
+        self.values = np.asarray(values)
+        self.device = SimpleNamespace(index=0)
+        self.requires_grad = False
+
+    @property
+    def shape(self):
+        return self.values.shape
+
+    @property
+    def ndim(self):
+        return self.values.ndim
+
+    @property
+    def dtype(self):
+        return self.values.dtype
+
+    @property
+    def data(self):
+        return self
+
+    @data.setter
+    def data(self, other):
+        self.values = other.values
+
+    def __getitem__(self, index):
+        return _MegaTensor(self.values[index])
+
+    def chunk(self, count, dim):
+        return tuple(_MegaTensor(a) for a in np.split(self.values, count, axis=dim))
+
+    def squeeze(self, dim):
+        return _MegaTensor(np.squeeze(self.values, axis=dim))
+
+    def unsqueeze(self, dim):
+        return _MegaTensor(np.expand_dims(self.values, axis=dim))
+
+    def copy_(self, other):
+        self.values[...] = other.values
+
+    def contiguous(self):
+        return self
+
+    def to(self, dtype):
+        return _MegaTensor(self.values.astype(dtype))
+
+
+@pytest.fixture
+def step5_int8_experts(modules, monkeypatch):
+    from vllm_sail import envs
+
+    for name in (
+        "MEGA_MOE_MMA_TYPE",
+        "MEGA_MOE_ULTRA_EP",
+        "STEP5_STATIC_REDUNDANT_EXPERTS",
+    ):
+        monkeypatch.delenv("VLLM_SAIL_" + name, raising=False)
+        monkeypatch.delenv("VLLM_PPU_" + name, raising=False)
+
+    class Module:
+        def __init__(self):
+            self.params = {}
+
+        def register_parameter(self, name, value):
+            self.params[name] = value
+            setattr(self, name, value)
+
+        def register_buffer(self, name, value, persistent):
+            setattr(self, name, value)
+
+        def named_parameters(self):
+            return self.params.items()
+
+        def _map_global_expert_id(self, expert_id):
+            return (
+                [expert_id - self.experts_start_idx]
+                if self.experts_start_idx <= expert_id < self.experts_end_idx
+                else []
+            )
+
+    class Quant:
+        quant_format = "int-quantized"
+        ignore = []
+        packed_modules_mapping = {}
+        target_scheme_map = {"Linear": _int8_scheme() | {"format": None}}
+        schemes = {}
+
+        def get_scheme_dict(self, layer, layer_name):
+            return self.schemes.get(layer_name)
+
+    modules(
+        "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors",
+        CompressedTensorsConfig=Quant,
+    )
+    modules(
+        "vllm.model_executor.layers.quantization.compressed_tensors.utils",
+        should_ignore_layer=lambda name, ignore, fused_mapping: name in ignore,
+    )
+    modules(
+        "vllm.model_executor.layers.quantization.mxfp4",
+        Mxfp4Config=type("Mxfp4", (), {}),
+    )
+    modules(_MEGAMOE_PROVIDER, MEGA_MOE_MXFP4="MXFP4")
+    utility = load_patch(_MEGAMOE_API)
+    torch = SimpleNamespace(
+        nn=SimpleNamespace(Module=Module, Parameter=lambda x, requires_grad: x),
+        int8=np.int8,
+        int32=np.int32,
+        int64=np.int64,
+        float32=np.float32,
+        bfloat16=np.float16,
+        float8_e4m3fn="fp8",
+        empty=lambda shape, dtype: _MegaTensor(np.empty(shape, dtype=dtype)),
+        empty_like=lambda x: _MegaTensor(np.empty_like(x.values)),
+        where=lambda mask, yes, no: _MegaTensor(np.where(mask.values, yes, no.values)),
+    )
+    namespace = dict(
+        torch=torch,
+        envs=envs,
+        sail_envs=envs,
+        DeepGemmMegaMoEExperts=Module,
+        MEGA_MOE_MXFP4="MXFP4",
+        MEGA_MOE_FORMATS=utility.MEGA_MOE_FORMATS,
+        EplbLayerState=lambda: SimpleNamespace(logical_to_physical_map=None),
+        set_weight_attrs=lambda p, attrs: p.__dict__.update(attrs),
+        check_mega_moe_supported=lambda *args: None,
+        SimpleNamespace=SimpleNamespace,
+        _FP8_CHANNELWISE="fp8_channelwise",
+        _INT8_CHANNELWISE="int8_channelwise",
+        DEEP_GEMM_MMA_TYPES=utility.DEEP_GEMM_MMA_TYPES,
+        _MegaMoEMethod=SimpleNamespace,
+        get_ep_group=lambda: SimpleNamespace(
+            device_group=SimpleNamespace(size=lambda: 2, rank=lambda: 1)
+        ),
+        is_int8_w8a8_scheme=utility.is_int8_w8a8_scheme,
+    )
+    parent = function(_MEGAMOE_IMPL, _MEGAMOE_CLASS, namespace)
+    namespace["PPUDeepGemmMegaMoEExperts"] = parent
+    function(
+        "vllm_sail/models/step5/mega_moe.py", "_int8_channelwise_config", namespace
+    )
+    cls = function(
+        "vllm_sail/models/step5/mega_moe.py", "PPUStep5MegaMoEExperts", namespace
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            enable_eplb=False,
+            eplb_config=SimpleNamespace(num_redundant_experts=0),
+            enable_dbo=False,
+            data_parallel_size=1,
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        kv_transfer_config=None,
+        speculative_config=None,
+    )
+    kwargs = dict(
+        num_experts=4,
+        top_k=2,
+        hidden_size=8,
+        intermediate_size=4,
+        quant_config=Quant(),
+        activation="swiglustep",
+        activation_clamp=7.0,
+        prefix="model.layers.3.moe.experts.routed_experts",
+    )
+    return SimpleNamespace(
+        cls=cls, config=config, kwargs=kwargs, namespace=namespace, utility=utility
+    )
+
+
+@pytest.mark.parametrize("bad", ["asymmetric", "mixed", "ignored", "format"])
+def test_step5_int8_checks_each_bank_before_allocating(step5_int8_experts, bad):
+    h = step5_int8_experts
+    quant = h.kwargs["quant_config"]
+    prefix = h.kwargs["prefix"]
+    if bad == "asymmetric":
+        quant.target_scheme_map = {"Linear": _int8_scheme(symmetric=False)}
+    elif bad == "mixed":
+        quant.schemes = {prefix + ".w2_weight": _int8_scheme(strategy="tensor")}
+    elif bad == "ignored":
+        quant.ignore = [prefix + ".w2_weight"]
+    else:
+        quant.target_scheme_map = {
+            "Linear": _int8_scheme() | {"format": "pack-quantized"}
+        }
+    with pytest.raises(
+        ValueError, match="requires MXFP4, channelwise FP8 or INT8 W8A8"
+    ):
+        h.cls(h.config, **h.kwargs)
+    assert not h.config.compilation_config.static_forward_context
+
+
+@pytest.mark.parametrize(
+    "invalid", ["ep", "eplb", "redundant", "dbo", "ubatch", "topk"]
+)
+def test_step5_int8_preserves_parallelism_limits(step5_int8_experts, invalid):
+    h = step5_int8_experts
+    parallel = h.config.parallel_config
+    if invalid == "ep":
+        parallel.enable_expert_parallel = False
+    elif invalid == "eplb":
+        parallel.enable_eplb = True
+    elif invalid == "redundant":
+        parallel.eplb_config.num_redundant_experts = 1
+    elif invalid == "dbo":
+        parallel.enable_dbo = True
+    elif invalid == "ubatch":
+        parallel.ubatch_size = 2
+    else:
+        h.kwargs["top_k"] = 17
+    with pytest.raises(ValueError):
+        h.cls(h.config, **h.kwargs)
+
+
+@pytest.mark.parametrize("column_scales", [False, True])
+def test_step5_int8_loads_global_banks_and_transforms_once(
+    step5_int8_experts, column_scales
+):
+    h = step5_int8_experts
+    layer = h.cls(h.config, **h.kwargs)
+    assert layer.mma_type == "int8xint8" and not layer.ultra_ep_requested
+    assert layer.w13_weight.shape == (2, 8, 8)
+    assert layer.w2_weight.shape == (2, 8, 4)
+    assert layer.w13_weight_scale.shape == (2, 8)
+    assert layer.w2_weight_scale.quant_method == "channel"
+    for name, param in layer.named_parameters():
+        shape = (4, *param.shape[1:])
+        raw = np.arange(np.prod(shape), dtype=param.dtype).reshape(shape)
+        if column_scales and name.endswith("scale"):
+            raw = raw[..., None]
+        assert layer.weight_loader(param, _MegaTensor(raw), return_success=True)
+        np.testing.assert_array_equal(param.values, raw[2:].reshape(param.shape))
+    with pytest.raises(ValueError, match="Invalid Step5 int8xint8"):
+        layer._load_weight(
+            layer.w2_weight[0],
+            _MegaTensor(np.ones((8, 4), dtype=np.uint8)),
+            "w2",
+            False,
+        )
+    calls = []
+
+    def transform(l1, l2):
+        calls.append("transform")
+        return tuple(
+            tuple(_MegaTensor(t.values.copy()) for t in pair) for pair in (l1, l2)
+        )
+
+    api = SimpleNamespace(transform_weights_for_mega_moe=transform)
+    h.namespace["mega_moe_api"] = lambda mode: api
+    layer.prepare_weights()
+    transformed = layer._transformed_weights
+    layer.prepare_weights()
+    assert layer._kernel_weights(api) is transformed
+    assert calls == ["transform"]
+    assert layer.w13_weight.values is transformed[0][0].values
+    with pytest.raises(RuntimeError, match="Reloading transformed"):
+        layer.weight_loader(
+            layer.w2_weight, _MegaTensor(np.zeros((2, 8, 4), dtype=np.int8))
+        )
+    layer.eplb_state.logical_to_physical_map = object()
+    with pytest.raises(NotImplementedError, match="does not support EPLB"):
+        layer._kernel_weights(api)
+
+
+@pytest.mark.parametrize("tokens", [0, 3])
+def test_step5_int8_forward_uses_token_dispatch_and_masks_padding(
+    step5_int8_experts, tokens
+):
+    h = step5_int8_experts
+    layer = h.cls(h.config, **h.kwargs)
+    layer.ready = True
+    layer._transformed_weights = (layer.l1_weights, layer.l2_weights)
+    buffer = SimpleNamespace(
+        x=object(), x_sf=object(), topk_idx=object(), topk_weights=object()
+    )
+    layer.get_symm_buffer = lambda replicas: buffer
+    events = []
+
+    def dispatch(x, ids, weights, *, group_size, mma_type, num_tokens, **kwargs):
+        assert group_size == 0 and mma_type == "int8xint8"
+        assert num_tokens == tokens and ids.dtype == np.int64
+        if tokens:
+            assert (ids.values[-1] == -1).all() and (weights.values[-1] == 0).all()
+            assert (ids.values[:-1] == 2).all()
+        events.append("dispatch")
+
+    def kernel(output, l1, l2, symm, *, recipe=(1, 1, 0), **kwargs):
+        assert recipe == (1, 1, 0) and symm is buffer
+        assert (
+            kwargs["activation"] == "swiglu_step" and kwargs["activation_clamp"] == 7.0
+        )
+        output.values.fill(0)
+        events.append("kernel")
+
+    api = h.utility._Int8MegaMoEAPI(
+        SimpleNamespace(mega_moe_pre_dispatch=dispatch, int8_int8_mega_moe=kernel)
+    )
+    h.namespace["mega_moe_api"] = lambda mode: api
+    hidden = _MegaTensor(np.ones((tokens, 8), dtype=np.float16))
+    ids = _MegaTensor(np.full((tokens, 2), 2, dtype=np.int32))
+    weights = _MegaTensor(np.ones((tokens, 2), dtype=np.float32))
+    padding = _MegaTensor(np.arange(tokens) == tokens - 1)
+    output = layer.forward(hidden, weights, ids, padding)
+    assert output.shape == hidden.shape and events == ["dispatch", "kernel"]
+
+
+@pytest.mark.upstream_source
+def test_step5_int8_checkpoint_names_reach_real_model_loader(
+    step5_int8_experts, modules, upstream_source_root
+):
+    h = step5_int8_experts
+    layer = h.cls(h.config, **h.kwargs)
+    prefix = "layers.3.moe.experts.routed_experts."
+    modules(
+        "vllm.model_executor.model_loader.weight_utils",
+        default_weight_loader=lambda *args: pytest.fail("unexpected default loader"),
+        maybe_remap_kv_scale_name=lambda name, params: name,
+    )
+    load = function(
+        upstream_source_root / "vllm/models/step5/nvidia/model.py",
+        "Step5Model.load_weights",
+        dict(
+            extract_layer_index=lambda prefix: 3,
+            is_pp_missing_parameter=lambda name, model: False,
+            _STEP5_WEIGHT_SHARDS=[],
+            skip_spec_layers=lambda weights, config: weights,
+        ),
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(num_attention_groups=2, num_hidden_layers=4),
+        moe_num_experts=4,
+        named_parameters=lambda: [
+            (prefix + name, p) for name, p in layer.named_parameters()
+        ],
+    )
+    tensors = []
+    for projection, rows, width in (("gate", 4, 8), ("up", 4, 8), ("down", 8, 4)):
+        for suffix, shape, dtype in (
+            ("weight", (4, rows, width), np.int8),
+            ("weight_scale", (4, rows, 1), np.float32),
+        ):
+            values = np.arange(np.prod(shape), dtype=dtype).reshape(shape)
+            tensors.append(
+                (f"model.layers.3.moe.{projection}_proj.{suffix}", _MegaTensor(values))
+            )
+    loaded = load(model, tensors)
+    assert loaded == {prefix + name for name, _ in layer.named_parameters()}
+    for (_, source), (bank, shard) in zip(
+        tensors,
+        [
+            ("w13", "w1"),
+            ("w13", "w1"),
+            ("w13", "w3"),
+            ("w13", "w3"),
+            ("w2", "w2"),
+            ("w2", "w2"),
+        ],
+        strict=True,
+    ):
+        scale = source.ndim == 3 and source.shape[-1] == 1
+        actual = getattr(layer, bank + ("_weight_scale" if scale else "_weight")).values
+        if bank == "w13":
+            actual = actual[:, :4] if shard == "w1" else actual[:, 4:]
+        np.testing.assert_array_equal(actual, source.values[2:].reshape(actual.shape))
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_step5_int8_ignored_tail_keeps_bf16_and_rejects_partial_banks(
+    megamoe_patch, modules, partial
+):
+    h = megamoe_patch
+    prefix = "model.layers.88.moe.experts"
+    ignored = {prefix + ".w13_weight"}
+    if not partial:
+        ignored.add(prefix + ".w2_weight")
+    modules(
+        "vllm.model_executor.layers.quantization.compressed_tensors.utils",
+        should_ignore_layer=lambda name, ignore, fused_mapping: name in ignore,
+    )
+    quant = SimpleNamespace(
+        get_name=lambda: "compressed-tensors", ignore=ignored, packed_modules_mapping={}
+    )
+    h.patch.install()
+    config = SimpleNamespace(
+        kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
+        parallel_config=SimpleNamespace(
+            all2all_backend="allgather_reducescatter", use_sequence_parallel_moe=False
+        ),
+    )
+    kwargs = dict(quant_config=quant, prefix=prefix, activation_clamp=7.0)
+    if partial:
+        with pytest.raises(ValueError, match="both expert banks to match"):
+            h.step5.Step5MegaMoE(config, **kwargs)
+    else:
+        result = h.step5.Step5MegaMoE(config, **kwargs)
+        assert result.kwargs["quant_config"] is None
+        assert result.kwargs["prefix"] == prefix
+        assert config.kernel_config.moe_backend == "deep_gemm_mega_moe"

@@ -22,6 +22,109 @@ from vllm_sail import envs
 from vllm_sail.models.step5.ops import soft_fp8
 
 
+def _split_supported_sm80(
+    query,
+    key,
+    weights,
+    q_weight,
+    k_weight,
+    k_bias,
+    cos_sin_cache,
+    positions,
+    zero_centered,
+    main_inputs,
+    decode_cache,
+    decode_ring,
+    decode_z,
+    decode_slots,
+    q_dtype,
+):
+    from vllm_sail.patch.performance.step5_qknorm_rope_cache import (
+        _supported as _main_supported,
+    )
+
+    if not envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV or query.ndim != 2:
+        return False
+    qkv, qw, kw, rope, slots, kc, vc, qh, kh, rotary, main_eps, bias, _, _ = main_inputs
+    tokens = query.shape[0]
+    if (
+        not 0 < tokens <= 128
+        or query.shape != (tokens, 4 * 256)
+        or key.shape != (tokens, 256)
+        or weights.shape != (tokens, 4)
+        or query.dtype != torch.bfloat16
+        or not query.is_cuda
+        or key.dtype != query.dtype
+        or weights.dtype != torch.float32
+        or cos_sin_cache.ndim != 2
+        or cos_sin_cache.shape[1] != 32
+        or cos_sin_cache.dtype != query.dtype
+        or positions.shape != (tokens,)
+        or positions.dtype != torch.int64
+        or not positions.is_contiguous()
+        or float(zero_centered) != 1.0
+        or q_dtype not in (None, query.dtype)
+        or (qh, kh, rotary) != (16, 1, 64)
+        or qkv.shape[0] != tokens
+        or qw.dtype != torch.float32
+        or kw.dtype != torch.float32
+        or rope.dtype != torch.bfloat16
+        or main_eps != 1e-5
+        or float(bias) != 1.0
+        or kc.stride() != vc.stride()
+    ):
+        return False
+    for t in (query, key, weights, cos_sin_cache):
+        if t.stride(1) != 1 or t.device != query.device:
+            return False
+    for t in (q_weight, k_weight, k_bias):
+        if (
+            t.shape != (256,)
+            or t.dtype != query.dtype
+            or not t.is_contiguous()
+            or t.device != query.device
+        ):
+            return False
+    if (
+        not _main_supported(
+            qkv, qw, kw, rope, positions, slots, kc, vc, qh, kh, 192, rotary, "auto"
+        )
+        or qkv.device != query.device
+    ):
+        return False
+    if decode_cache is None:
+        return decode_ring is None and decode_z is None and decode_slots is None
+    if decode_ring is None or decode_z is None or decode_slots is None:
+        return False
+    mean, ring = decode_cache.mean, decode_ring.rows
+    base = decode_ring.metadata().base
+    if (
+        decode_z.shape != (tokens, 256)
+        or decode_z.dtype != query.dtype
+        or decode_z.stride(1) != 1
+        or decode_slots.ndim != 1
+        or decode_slots.numel() > tokens
+        or decode_slots.dtype != torch.int64
+        or mean.ndim != 3
+        or mean.shape[2] != 256
+        or mean.dtype not in (torch.float16, torch.uint8)
+        or not mean.is_contiguous()
+        or ring.ndim != 2
+        or ring.shape[1] != 512
+        or ring.dtype != query.dtype
+        or not ring.is_contiguous()
+        or decode_ring.capacity < 8
+        or base.shape != (tokens,)
+        or base.dtype != torch.int64
+        or not base.is_contiguous()
+    ):
+        return False
+    return all(
+        t.device == query.device
+        for t in (positions, decode_z, decode_slots, mean, ring, base)
+    )
+
+
 def _split_supported(
     query,
     key,
@@ -156,6 +259,27 @@ def _split_prepare(
         _k_scale,
         _v_scale,
     ) = main_inputs
+    if current_platform.is_ppu() and current_platform.is_device_capability(80):
+        from vllm_sail.models.step5.ops.decode_split_prep_sm80 import prepare
+
+        return prepare(
+            query,
+            key,
+            weights,
+            q_weight,
+            k_weight,
+            k_bias,
+            cos_sin_cache,
+            positions,
+            eps,
+            zero_centered,
+            native_rope,
+            main_inputs,
+            decode_cache,
+            decode_ring,
+            decode_z,
+            decode_slots,
+        )
     tokens = query.shape[0]
     heads = query.shape[1] // 256
     padded_heads = max(heads, 8)
@@ -246,7 +370,10 @@ def maybe_split(
     q_dtype=None,
     q_scale=1.0,
 ):
-    if _split_supported(
+    supported = _split_supported
+    if current_platform.is_ppu() and current_platform.is_device_capability(80):
+        supported = _split_supported_sm80
+    if supported(
         query,
         key,
         weights,

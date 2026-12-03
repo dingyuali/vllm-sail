@@ -41,9 +41,495 @@ def test_radix_mixed_history(threads, width):
         assert output[row, 0, k].item() == n
 
 
+@pytest.mark.parametrize("storage", ["fp16", "byte"])
+@pytest.mark.parametrize(
+    "case", ["tile129", "mtp_groups", "causal_edges", "decode8_1k"]
+)
+def test_sm80_direct_v1_preserves_oracle_metadata_graph_and_tail(
+    monkeypatch, storage, case
+):
+    """Decode preserves four FMA chains; quantize SM80 E4M3 inputs on CPU only."""
+    from functools import partial
+    from types import SimpleNamespace
+
+    import torch
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+        pytest.skip("Requires Zhenwu 810E (PPU SM80)")
+    import vllm_sail
+
+    vllm_sail.register_out_of_tree()
+    from vllm.models.step5.nvidia.ops import sparse_indexer_scores as upstream
+
+    from tests.support.step5_score_testing import (
+        direct_cases,
+        direct_check,
+        direct_host_pages,
+        direct_host_rows,
+    )
+    from vllm_sail.models.step5.ops import soft_fp8
+    from vllm_sail.models.step5.ops.direct_scores_sm80 import _direct_scores_sm80
+
+    spec = next(x for x in direct_cases() if x["name"] == case) | dict(storage=storage)
+    host, seqs = direct_host_rows(spec)
+    pages = direct_host_pages(spec)
+    tokens, groups, heads = spec["requests"] * spec["query_len"], spec["groups"], 8
+    torch.manual_seed(spec["seed"])
+    q = (torch.randn(tokens, groups, heads, 256) * 0.125).to(torch.float8_e4m3fn)
+    k = (torch.randn(pages.pages, spec["rpb"], 256) * 0.125).to(torch.float8_e4m3fn)
+    w = torch.randn(tokens, groups, heads) * 0.2
+    if spec["pattern"] == "near_ties":
+        q.fill_(0.125)
+        k.fill_(0.125)
+        k.view(torch.uint8)[:, 1::2, 0] += 1
+    if storage == "fp16":
+        q, k = q.half().cuda(), k.half().cuda()
+    else:
+        q, k = (
+            q.view(torch.uint8).cuda().view(torch.float8_e4m3fn),
+            k.view(torch.uint8).cuda(),
+        )
+    query = torch.empty(
+        (tokens + 1, groups + 1, heads, 256), device="cuda", dtype=q.dtype
+    )[1:, 1:]
+    if storage == "byte":
+        query.view(torch.uint8).copy_(q.view(torch.uint8))
+    else:
+        query.copy_(q)
+    weights = torch.empty((tokens + 1, groups + 1, heads), device="cuda")[1:, 1:]
+    weights.copy_(w)
+    mean = torch.empty(
+        (pages.pages, spec["rpb"] + 1, 256), device="cuda", dtype=k.dtype
+    )[:, : spec["rpb"]]
+    mean.copy_(k)
+    columns = (spec["capacity"] + spec["rpb"] - 1) // spec["rpb"]
+    table = torch.empty(
+        (spec["requests"], columns + 3), device="cuda", dtype=torch.int32
+    )[:, :columns]
+    table.copy_(torch.tensor(pages.table, device="cuda", dtype=torch.int32))
+    slots = torch.empty(2 * tokens + 1, device="cuda", dtype=torch.int64)[1::2]
+    slots.copy_(
+        torch.tensor(
+            [0 if host[t * groups][0] else -1 for t in range(tokens)], device="cuda"
+        )
+    )
+    seq = torch.empty(2 * spec["requests"] + 1, device="cuda", dtype=torch.int64)[1::2]
+    seq.copy_(torch.tensor(seqs, device="cuda"))
+    data = SimpleNamespace(
+        torch=torch,
+        spec=spec,
+        host=host,
+        host_table=pages.table,
+        query=query,
+        weights=weights,
+        mean=mean,
+        table=table,
+        slots=slots,
+        seq=seq,
+    )
+    original, calls = upstream._direct_scores, []
+
+    class Recorder:
+        def __getitem__(self, grid):
+            def run(*args, **kwargs):
+                args[6].fill_(float("nan"))
+                compiled = original[grid](*args, **kwargs)
+                values = list(args)
+                if values[0].dtype == torch.float8_e4m3fn:
+                    values[0] = values[0].view(torch.uint8)
+                launch_grid = grid
+                if compiled.name.startswith("_direct_scores_sm80"):
+                    values[27], launch_grid = 16, (16 * grid[1],)
+                    stages = 1 if storage == "fp16" else 2
+                    kwargs = dict(kwargs, num_warps=4, num_stages=stages)
+                    kernel = _direct_scores_sm80
+                else:
+                    kernel = soft_fp8._direct_scores
+                calls.append(
+                    SimpleNamespace(
+                        args=values,
+                        name=compiled.name,
+                        replay=partial(kernel[launch_grid], *values, **kwargs),
+                    )
+                )
+                return compiled
+
+            return run
+
+    monkeypatch.setattr(upstream, "_direct_scores", Recorder())
+    for mode in ("v0", "v1"):
+        monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", mode)
+        scores, metadata = upstream.decode_summary_scores(
+            query,
+            weights,
+            mean,
+            table,
+            slots,
+            seq,
+            spec["capacity"],
+            num_sms=64,
+            row_groups=groups,
+            query_len=spec["query_len"],
+        )
+        calls[-1].scores, calls[-1].metadata = scores, metadata
+    assert len(calls) == 2 and calls[1].args[27] == 16
+    assert calls[1].name == "_direct_scores_sm80"
+    checked = direct_check(data, *calls, oracle_samples=4)
+    assert all(x["status"] == "passed" for x in checked["fp32_oracle"].values())
+
+
+def _sm80_grouped_case(storage, heads, next_n, *, rows=258, regions=641, groups=3):
+    """Packed request-local pages, strided Q/weights/lengths and partial spans."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_sail.models.step5.ops import score_pipeline, soft_fp8
+    from vllm_sail.models.step5.ops.sparse_attention_opt import grouped_paged_logits
+
+    torch.manual_seed(3015)
+    split = (rows // 3 // next_n) * next_n
+    starts = (0, split, rows)
+    pages = ((regions + 127) // 128) * 4
+    q = (torch.randn(rows, groups, heads, 256) * 0.125).to(torch.float8_e4m3fn)
+    k = (torch.randn(2 * pages, 32, 256) * 0.125).to(torch.float8_e4m3fn)
+    w = torch.randn(rows, groups, heads) * 0.2
+    dtype = torch.float16 if storage == "fp16" else torch.float8_e4m3fn
+    query = torch.empty((rows + 1, groups + 1, heads, 256), dtype=dtype, device="cuda")[
+        1:, 1:
+    ]
+    if storage == "fp16":
+        query.copy_(q.half())
+    else:
+        query.view(torch.uint8).copy_(q.view(torch.uint8))
+    weights = torch.empty((rows + 1, groups + 1, heads), device="cuda")[1:, 1:]
+    weights.copy_(w)
+    width = 258 if storage == "fp16" else 260
+    packed = torch.empty(
+        (2 * pages, 32 * width),
+        dtype=(torch.float16 if storage == "fp16" else torch.uint8),
+        device="cuda",
+    )
+    packed[:, : 32 * 256].copy_(
+        (k.half() if storage == "fp16" else k.view(torch.uint8)).reshape(2 * pages, -1)
+    )
+    scales = torch.rand(2 * pages, 32) * 0.5 + 0.5
+    packed[:, 32 * 256 :].view(torch.float32).copy_(scales)
+    packed = packed.view(2 * pages, 32, 1, width)
+    host_lengths = [
+        max(0, min(regions, regions - 33 + r // 2)) for r in range(rows // next_n)
+    ]
+    host_lengths[0] = 0
+    lengths = torch.empty(2 * len(host_lengths) + 1, dtype=torch.int32, device="cuda")[
+        1::2
+    ]
+    lengths.copy_(torch.tensor(host_lengths, dtype=torch.int32))
+    owners = [0 if r < split else 1 for r in range(rows)]
+    table = torch.tensor(
+        [
+            [owners[r * next_n] * pages + p for p in range(pages)]
+            for r in range(rows // next_n)
+        ],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    host = score_pipeline.packed_spans(starts, (rows,), 4)[0][2]
+    spans = torch.tensor(host, dtype=torch.int32, device="cuda")
+
+    def reference(*, tile=32, warps=4):
+        outputs = torch.empty((groups, rows, regions), device=query.device)
+        for g in range(groups):
+            qview = query[:, g, :heads].unflatten(0, (-1, next_n))
+            qview = qview.view(torch.uint8) if storage == "byte" else qview
+            wview = weights[:, g, :heads]
+            output = outputs[g]
+            soft_fp8._paged_scores_sm90[(rows, (regions + tile - 1) // tile)](
+                qview,
+                packed,
+                wview,
+                lengths,
+                table,
+                output,
+                *qview.stride()[:3],
+                *wview.stride(),
+                packed.stride(0),
+                *table.stride(),
+                lengths.stride(0),
+                regions,
+                next_n,
+                heads,
+                32,
+                tile,
+                num_warps=warps,
+            )
+        return outputs
+
+    def candidate(**config):
+        result = grouped_paged_logits(
+            query,
+            weights,
+            packed,
+            lengths,
+            spans,
+            regions,
+            pages,
+            heads,
+            next_n,
+            groups=groups,
+            **config,
+        )
+        return result.unsqueeze(0) if groups == 1 else result
+
+    return SimpleNamespace(
+        query=query,
+        weights=weights,
+        packed=packed,
+        lengths=lengths,
+        spans=spans,
+        reference=reference,
+        candidate=candidate,
+        rows=rows,
+        regions=regions,
+        groups=groups,
+        heads=heads,
+        next_n=next_n,
+        storage=storage,
+    )
+
+
+@pytest.mark.parametrize("storage", ["fp16", "byte"])
+@pytest.mark.parametrize("heads", [4, 8, 16])
+@pytest.mark.parametrize("next_n", [1, 2])
+def test_sm80_grouped_prefill_preserves_scores_selection_and_graph(
+    storage, heads, next_n
+):
+    import torch
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+        pytest.skip("Requires Zhenwu 810E (PPU SM80)")
+    data = _sm80_grouped_case(storage, heads, next_n)
+    expected, actual = data.reference(), data.candidate()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert torch.equal(actual.topk(32).indices, expected.topk(32).indices)
+    torch.testing.assert_close(data.candidate(), actual, atol=0, rtol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = data.candidate()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(replayed, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("storage", ["byte", "fp16"])
+@pytest.mark.parametrize("heads", [4, 8, 16])
+def test_sm80_grouped_prefill_real_outer_groups_chunks_and_budget(
+    monkeypatch, storage, heads
+):
+    import torch
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+        pytest.skip("Requires Zhenwu 810E (PPU SM80)")
+    from tests.support.step5_attention_cases import prefill_lifecycle_case, resolve_case
+    from tests.support.step5_attention_testing import prepare_case
+    from tests.support.step5_score_testing import (
+        capture_layer_scores,
+        check_layer_scores,
+    )
+    from vllm_sail.models.step5.ops import score_pipeline, sparse_attention_opt
+
+    monkeypatch.setenv("VLLM_STEP5_INDEXER_FP8_AS_FP16", str(int(storage == "fp16")))
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORES", "v0")
+    case = prefill_lifecycle_case(8, 64, rows=4098 if heads == 4 else 4097)
+    case.update(entry="forward", paired=heads == 4)
+    rows, groups, padded = case["geometry"]["tokens"], 3, max(8, heads)
+    case["tensors"]["query"]["shape"] = [rows, groups * 8, 192]
+    case["tensors"]["output"]["shape"] = [rows, groups * 8, 192]
+    case["tensors"]["kv_cache"]["shape"][1] = groups
+    case["tensors"]["dsa_proxy_query"].update(
+        shape=[rows, groups, padded, 256],
+        dtype="torch.float16" if storage == "fp16" else "torch.float8_e4m3fn",
+    )
+    case["tensors"]["dsa_proxy_weights"]["shape"] = [rows, groups, padded]
+    case = resolve_case(
+        case,
+        {k: case["synthetic"][k] for k in ("query_lens", "seq_lens", "topk", "seed")},
+    )
+    data = prepare_case(case, "flashinfer")
+    baseline = capture_layer_scores(data)
+
+    class ForbiddenSM89:
+        def __getitem__(self, grid):
+            raise AssertionError("SM80 must not launch the SM89 FP8 scorer")
+
+    monkeypatch.setattr(sparse_attention_opt, "_grouped_scores_sm89", ForbiddenSM89())
+    for mode, budget, counter in (
+        ("v1", 1 << 30, "layer_resident_launches"),
+        ("v2", 1 << 30, "layer_compact_launches"),
+        ("v3", 0, "compact_chunks"),
+        ("v2", 0, "compact_chunks"),
+    ):
+        monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORES", mode)
+        monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_MAX_BYTES", str(budget))
+        before = score_pipeline._STATS[counter]
+        prior_stats = dict(score_pipeline._STATS)
+        actual = capture_layer_scores(data)
+        check_layer_scores(data, actual, baseline, oracle_count=3)
+        for a, b in zip(actual.scores, baseline.scores, strict=True):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+        assert actual.selected == baseline.selected
+        assert score_pipeline._STATS[counter] > before, {
+            "mode": mode,
+            "counter": counter,
+            "stats_delta": {
+                key: value - prior_stats.get(key, 0)
+                for key, value in score_pipeline._STATS.items()
+                if value != prior_stats.get(key, 0)
+            },
+        }
+        repeated = capture_layer_scores(data)
+        torch.testing.assert_close(repeated.output, actual.output, atol=0, rtol=0)
+        if mode == "v3" or not budget:
+            assert score_pipeline._LAYER_CONTEXT.get() is None
+    assert len(actual.scores) == groups * 2
+
+
+def _sm80_prefill_pair_case(heads, pattern, *, rows=17, width=513, block=64):
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_sail.models.step5.ops.dsa_native import compiled_op
+
+    torch.manual_seed(3016)
+    q = torch.randn((rows + 1, heads, 192), device="cuda", dtype=torch.bfloat16)[1:]
+    cache = torch.randn((270, 1, block, 384), device="cuda", dtype=torch.bfloat16) * 0.2
+    pages = 8192 // block
+    table = torch.stack(
+        [
+            torch.randperm(270, device="cuda", dtype=torch.int32)[:pages]
+            for _ in range(2)
+        ]
+    )
+    owners = torch.tensor(
+        [int(r >= rows // 3) for r in range(rows)], device="cuda", dtype=torch.int64
+    )
+    positions = torch.arange(rows, device="cuda", dtype=torch.int64) % 17 + 8175
+    selected = (
+        torch.arange(width, device="cuda", dtype=torch.int64).expand(rows, -1).clone()
+    )
+    if pattern in ("different", "duplicate"):
+        selected = torch.stack(
+            [torch.randperm(1023, device="cuda")[:width] for _ in range(rows)]
+        )
+    if pattern == "partial":
+        selected[1::2, ::7] += 128
+    if pattern == "duplicate":
+        selected[:, 1::2] = selected[:, ::2][:, : width // 2]
+    if pattern == "edges":
+        positions[:5] = torch.tensor(
+            [-1, torch.iinfo(torch.int64).max, 0, 8, 15], device="cuda"
+        )
+        selected[5::3, ::13] = torch.iinfo(torch.int64).max
+        selected[6::3, ::17] = -1
+    selected[:, -1] = torch.clamp(positions, min=0) // 8
+    tiles = torch.tensor([[0], [rows]], device="cuda", dtype=torch.int32)
+    op = compiled_op("prefill_sm80")
+    assert op is not None
+
+    def call(query_tile=1, *, output=None, launcher=None):
+        if output is None:
+            output = torch.full_like(q, 7)
+        (op if launcher is None else launcher)(
+            q,
+            cache,
+            selected,
+            table,
+            owners,
+            positions,
+            tiles,
+            output,
+            1024,
+            192**-0.5,
+            query_tile,
+        )
+        return output
+
+    return SimpleNamespace(
+        call=call,
+        q=q,
+        cache=cache,
+        selected=selected,
+        table=table,
+        owners=owners,
+        positions=positions,
+        rows=rows,
+        heads=heads,
+        width=width,
+        pattern=pattern,
+    )
+
+
+def _check_sm80_prefill_pair_oracle(data, actual):
+    import torch
+
+    width = data.width
+    for row in (0, 2, 5, data.rows - 1):
+        pos, owner = int(data.positions[row]), int(data.owners[row])
+        if pos < 0 or pos > torch.iinfo(torch.int32).max:
+            assert torch.count_nonzero(actual[row]) == 0
+            continue
+        live = min(width, pos // 8 + 1)
+        ids = data.selected[row, width - live :].cpu().tolist()
+        tokens = [
+            int(region) * 8 + t
+            for region in ids
+            if 0 <= region <= pos // 8
+            for t in range(min(8, pos - int(region) * 8 + 1))
+        ]
+        if not tokens:
+            assert torch.count_nonzero(actual[row]) == 0
+            continue
+        tokens = torch.tensor(tokens, device="cuda")
+        physical = data.table[owner, tokens // data.cache.shape[2]].long()
+        kv = data.cache[physical, 0, tokens % data.cache.shape[2]].float()
+        logits = data.q[row].float() @ kv[:, :192].T * 192**-0.5
+        oracle = logits.softmax(-1) @ kv[:, 192:]
+        torch.testing.assert_close(actual[row].float(), oracle, atol=0.001, rtol=0.01)
+
+
+@pytest.mark.parametrize("heads", [8, 16])
+@pytest.mark.parametrize(
+    "pattern", ["identical", "partial", "different", "duplicate", "edges"]
+)
+@pytest.mark.parametrize("width", [5, 513])
+def test_sm80_prefill_pair_reuse_preserves_selection_order_causality_and_graph(
+    heads, pattern, width
+):
+    import torch
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+        pytest.skip("Requires Zhenwu 810E (PPU SM80)")
+    data = _sm80_prefill_pair_case(heads, pattern, width=width)
+    expected, actual = data.call(1), data.call(2)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    _check_sm80_prefill_pair_oracle(data, actual)
+    torch.testing.assert_close(data.call(2), expected, atol=0, rtol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = data.call(2)
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(replayed, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("rows", [32, 64, 96, 128])
 @pytest.mark.parametrize("capacity", [8192, 16384, 131072])
-def test_direct_fp8_decode_schedule(monkeypatch, rows, capacity):
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+def test_direct_fp8_decode_schedule(monkeypatch, rows, capacity, mode):
     import torch
     from vllm.models.step5.nvidia import flashinfer_sparse
     from vllm.platforms import current_platform
@@ -72,7 +558,7 @@ def test_direct_fp8_decode_schedule(monkeypatch, rows, capacity):
         437, capacity * 8, rows // 4, dtype=torch.int32, device="cuda"
     )
     args = (q, weights, mean.view(torch.uint8), table, slots, lengths, capacity)
-    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORES", "v0")
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v0")
     expected, expected_meta = launch(*args, num_sms=39, query_len=4)
     kernel = sparse_indexer_scores._direct_scores
     launches = []
@@ -80,19 +566,17 @@ def test_direct_fp8_decode_schedule(monkeypatch, rows, capacity):
     class RecordLaunch:
         def __getitem__(self, grid):
             def run(*args, **kwargs):
-                launches.append((grid, kwargs["num_warps"]))
-                return kernel[grid](*args, **kwargs)
+                compiled = kernel[grid](*args, **kwargs)
+                launches.append((grid, kwargs["num_warps"], compiled.name))
+                return compiled
 
             return run
 
     monkeypatch.setattr(sparse_indexer_scores, "_direct_scores", RecordLaunch())
-    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORES", "v1")
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", mode)
     actual, actual_meta = launch(*args, num_sms=39, query_len=4)
-    assert [warps for _, warps in launches] == [
-        4 if capacity > 16384 and rows == 96 else 1
-    ]
-    if capacity == 131072 and rows == 64:
-        assert launches == [((19, 64), 1)]
+    assert len(launches) == 1
+    assert launches[0][2] == "_direct_scores_resident"
     for name in ("active", "positions", "current", "lengths", "topk_lengths"):
         torch.testing.assert_close(
             getattr(actual_meta, name), getattr(expected_meta, name)
@@ -211,9 +695,10 @@ def test_selector_topk_lengths_mirrors_current(rows, width):
     torch.testing.assert_close(decode, baseline, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("threads", [256, 1024])
+@pytest.mark.parametrize("threads", [0, 256, 1024])
+@pytest.mark.parametrize("k", [511, 512, 513, 1023, 1024])
 @pytest.mark.parametrize("kind", ["finite", "ties", "nan", "inf", "zeros", "short"])
-def test_native_stable_sort_matches_triton(threads, kind):
+def test_native_stable_sort_matches_triton(threads, k, kind):
     """The fused selector epilogue must equal _stable_topk_regions SORT=True.
 
     Covers the ignore-NaN cutoff, smallest-ID tie fill, ascending order, -1 left
@@ -226,7 +711,7 @@ def test_native_stable_sort_matches_triton(threads, kind):
     from vllm_sail.models.step5.ops.selector_v2 import allocate, raw_select
 
     torch.manual_seed(77)
-    rows, regions, k = 48, 8192, 512
+    rows, regions = 48, 8192
     scores = torch.randn(rows, regions, device="cuda")
     if kind == "ties":
         scores.mul_(8).round_()
@@ -327,6 +812,121 @@ def test_radix_keeps_entire_cutoff_bin(threads, width):
     assert output[0, 0, topk].item() == current
 
 
+@pytest.mark.cap80
+@pytest.mark.parametrize("threads", [0, 256, 1024])
+@pytest.mark.parametrize("sort", [False, True])
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize(
+    ("width", "k"),
+    [(512, 8), (4096, 512), (8192, 512), (8192, 1024), (16384, 512), (32768, 512)],
+)
+def test_sm80_selector_wrapper_matches_cpu_and_replays(
+    monkeypatch, fused, sort, threads, width, k
+):
+    """Full entry preserves exact ties, padding and current-last in views/graphs."""
+    import torch
+    from vllm.platforms import current_platform
+
+    from vllm_sail.models.step5.ops.selector_v2 import select_regions
+
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+        pytest.skip("Requires Zhenwu 810E PPU")
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SELECTOR_FUSED_SORT", str(int(fused)))
+    torch.manual_seed(197)
+    rows = 192
+    host = torch.randn(rows, width).mul_(4).round_()
+    counts = [min(width - 1, n) for n in [0, 31, k - 1, k, k + 1, width - 1]]
+    counts = [counts[i % len(counts)] for i in range(rows)]
+    expected = torch.full((rows, k + 1), -1, dtype=torch.int64)
+    for row, count in enumerate(counts):
+        ids = host[row, :count].argsort(descending=True, stable=True)[:k].sort().values
+        expected[row, k - ids.numel() : k] = ids
+        expected[row, k] = count
+    storage = torch.empty(rows * width + 1, device="cuda")
+    scores = storage[1:].view(rows, width)
+    scores.copy_(host)
+    current = torch.tensor(counts, dtype=torch.int64, device="cuda")
+    lengths = current.to(torch.int32)
+    for _ in range(3):
+        actual = select_regions(
+            scores, current, k, topk_lengths=lengths, sort=sort, threads=threads
+        )
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = select_regions(
+            scores, current, k, topk_lengths=lengths, sort=sort, threads=threads
+        )
+    for _ in range(3):
+        graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.cap80
+@pytest.mark.parametrize("threads", [0, 256, 1024])
+def test_sm80_selector_packed_keeps_page_mapping(threads):
+    """Packed retains its launcher; heads/missing pages preserve region/start contracts."""
+    import torch
+    from vllm.platforms import current_platform
+
+    from vllm_sail.models.step5.ops.selector_v2 import raw_select
+
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+        pytest.skip("Requires Zhenwu 810E PPU")
+    rows, heads, width, k = 8, 2, 8192, 512
+    torch.manual_seed(198)
+    host = torch.rand(rows, heads, width).argsort(dim=-1).float()
+    scores = host.cuda()
+    counts = [0, 31, 511, 512, 513, 4096, 8191, 8192]
+    current = torch.tensor(counts, dtype=torch.int64, device="cuda")
+    pages = width // 8
+    host_table = torch.arange(pages - 1, -1, -1, dtype=torch.int32)
+    host_table[::13] = -1
+    table = host_table.expand(rows, -1).contiguous().cuda()
+    workspace = torch.empty((rows, heads, 0), dtype=torch.int32, device="cuda")
+    regions = torch.empty((rows, heads, k + 1), dtype=torch.int32, device="cuda")
+    starts = torch.empty_like(regions)
+    raw_select(
+        scores,
+        current,
+        table,
+        workspace,
+        regions,
+        starts,
+        topk=k,
+        packed=True,
+        threads=threads,
+    )
+    regions, starts = regions.cpu(), starts.cpu()
+    for row, count in enumerate(counts):
+        n = min(count, width - 1)
+        for head in range(heads):
+            ids = host[row, head, :n].topk(min(n, k)).indices.tolist()
+            pairs = []
+            for region in ids:
+                physical = int(host_table[region // 8])
+                pairs.append(
+                    (physical * 8 + region % 8, region * 8)
+                    if physical >= 0
+                    else (-1, -1)
+                )
+            pairs += [(-1, -1)] * (k - len(ids))
+            actual = list(
+                zip(
+                    regions[row, head, :k].tolist(),
+                    starts[row, head, :k].tolist(),
+                    strict=True,
+                )
+            )
+            assert sorted(actual) == sorted(pairs)
+            physical = int(host_table[n // 8])
+            assert regions[row, head, k].item() == (
+                physical * 8 + n % 8 if physical >= 0 else -1
+            )
+            assert starts[row, head, k].item() == (n * 8 if physical >= 0 else -1)
+
+
 @pytest.mark.parametrize("threads", [256, 1024])
 @pytest.mark.parametrize("kind", ["finite", "ties", "nan", "inf", "short"])
 @pytest.mark.parametrize("regions", [4096, 8192])
@@ -405,3 +1005,106 @@ def test_native_sort_matches_prefill_stabilization(rows, regions, kind, threads)
         triton.next_power_of_2(regions),
     )
     torch.testing.assert_close(native, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("heads,block", [(8, 16), (16, 32), (8, 64), (16, 128)])
+@pytest.mark.parametrize("scored", [False, True])
+def test_sm80_prefill_real_multichunk_matches_flashinfer(
+    monkeypatch, heads, block, scored
+):
+    """Run the production planner and forward with two requests and a one-row chunk tail."""
+    import torch
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+        pytest.skip("Requires Zhenwu 810E (PPU SM80)")
+    from tests.support.step5_attention_cases import prefill_lifecycle_case
+    from tests.support.step5_attention_testing import (
+        capture_selection,
+        correctness,
+        prepare_case,
+    )
+    from vllm_sail.models.step5.ops import dsa_native
+
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_PREFILL_FP8", "0")
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORES", "v3")
+    monkeypatch.setenv("VLLM_STEP5_INDEXER_FP8_AS_FP16", "0")
+    assert dsa_native.compiled_op("prefill_sm80") is not None, "Rebuild SAIL kernels"
+    case = prefill_lifecycle_case(heads, block, scored=scored)
+    reference = prepare_case(case, "flashinfer")
+    correctness(reference, sample_rows=9)
+    selected, _ = capture_selection(reference)
+    expected = reference.tensors["output"].clone()
+    for batch, query_tile in ((False, 1), (True, 1), (False, 2), (True, 2)):
+        monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_PREFILL_QUERY_TILE", str(query_tile))
+        monkeypatch.setenv(
+            "VLLM_SAIL_STEP5_DSA_PREFILL_BATCH_ATTENTION", str(int(batch))
+        )
+        native = prepare_case(case, "native")
+        plan = native.metadata.step5_runtime[5]
+        assert isinstance(plan, dsa_native.NativePrefill)
+        assert plan.chunk_rows == (4096, 1)
+        assert plan.batch_attention is batch
+        result = correctness(native, sample_rows=9)
+        actual, _ = capture_selection(native)
+        assert actual == selected
+        torch.testing.assert_close(
+            native.tensors["output"], expected, atol=0.001, rtol=0.01
+        )
+        assert result["repeated_output_exact"]
+        assert plan._bound is None and plan._batch is None
+        assert native.metadata.step5_sail_prefill_route["effective"] == "native"
+        assert native.metadata.step5_sail_prefill_route["branch"] == "native_sm80"
+
+
+@pytest.mark.parametrize(
+    "fallback", ["plan_missing_op", "bind_missing_op", "sm80_fp8_prefill"]
+)
+def test_sm80_prefill_real_multichunk_fallback_matches_reference(monkeypatch, fallback):
+    import torch
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+        pytest.skip("Requires Zhenwu 810E (PPU SM80)")
+    from tests.support.step5_attention_cases import prefill_lifecycle_case
+    from tests.support.step5_attention_testing import (
+        capture_selection,
+        correctness,
+        prepare_case,
+    )
+    from vllm_sail.models.step5.ops import dsa_native
+
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_PREFILL_FP8", "0")
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_PREFILL_BATCH_ATTENTION", "1")
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORES", "v3")
+    monkeypatch.setenv("VLLM_STEP5_INDEXER_FP8_AS_FP16", "0")
+    assert dsa_native.compiled_op("prefill_sm80") is not None, "Rebuild SAIL kernels"
+    case = prefill_lifecycle_case()
+    reference = prepare_case(case, "flashinfer")
+    selected, _ = capture_selection(reference)
+    expected = reference.tensors["output"].clone()
+    original = dsa_native.compiled_op
+
+    def missing(kind):
+        return None if kind == "prefill_sm80" else original(kind)
+
+    if fallback == "plan_missing_op":
+        monkeypatch.setattr(dsa_native, "compiled_op", missing)
+    elif fallback == "sm80_fp8_prefill":
+        monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_PREFILL_FP8", "1")
+    native = prepare_case(case, "native")
+    plan = native.metadata.step5_runtime[5]
+    assert isinstance(plan, dsa_native.NativePrefill) is (fallback == "bind_missing_op")
+    if fallback == "bind_missing_op":
+        monkeypatch.setattr(dsa_native, "compiled_op", missing)
+    correctness(native, sample_rows=9)
+    actual, _ = capture_selection(native)
+    assert actual == selected
+    torch.testing.assert_close(native.tensors["output"], expected, atol=0, rtol=0)
+    route = native.metadata.step5_sail_prefill_route
+    assert route["effective"] == "flashinfer"
+    assert route["reason"] == (
+        "sm80_fp8_prefill" if fallback == "sm80_fp8_prefill" else "missing_op"
+    )
+    if isinstance(plan, dsa_native.NativePrefill):
+        assert plan._bound is None and plan._batch is None

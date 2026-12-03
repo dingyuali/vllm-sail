@@ -17,7 +17,7 @@ _STATS = Counter()
 _PACKED_ATTRIBUTE = "step5_sail_packed_score_plan"
 _PACKED_CONTEXT = ContextVar("step5_packed_score", default=None)
 PACKED_REASON = (
-    "PPU SM89 Step5 prefill groups query/head rows within a request and reuses "
+    "PPU SM80/SM89 Step5 prefill groups query/head rows within a request and reuses "
     "the existing packed K; enabled by VLLM_SAIL_STEP5_DSA_SCORES=v2/v3, "
     "v0/v1 build no compact plan."
 )
@@ -89,13 +89,21 @@ def _integer_tensor(tensor, shape, device, *, wide=False):
         and tensor.dtype in ((torch.int32, torch.int64) if wide else (torch.int32,))
         and tensor.shape == shape
         and tensor.device == device
-        and tensor.stride(-1) == 1
+        and (shape[-1] <= 1 or tensor.stride(-1) == 1)
     )
 
 
 def _layer_compact(query, starts, regions, heads, mode):
     import torch
 
+    if tuple(torch.cuda.get_device_capability(query.device)) == (8, 0):
+        return (
+            mode == "v2"
+            and heads in (4, 8, 16)
+            and starts[-1] >= 256
+            and query.stride(2) == 256
+            and regions > 512
+        )
     return (
         mode == "v2"
         and tuple(torch.cuda.get_device_capability(query.device)) == (8, 9)
@@ -139,12 +147,6 @@ def layer_contract(metadata, runtime, query, weights, groups, real_heads):
         or weights.shape != query.shape[:3]
     ):
         return "query_geometry", None
-    if (
-        envs.VLLM_STEP5_INDEXER_FP8_AS_FP16
-        or query.dtype != torch.float8_e4m3fn
-        or weights.dtype != torch.float32
-    ):
-        return "dtype", None
     device = query.device
     if (
         not query.is_cuda
@@ -152,7 +154,16 @@ def layer_contract(metadata, runtime, query, weights, groups, real_heads):
         or metadata.slot_mapping.device != device
     ):
         return "device", None
-    if tuple(torch.cuda.get_device_capability(device)) < (8, 9):
+    sm80 = tuple(torch.cuda.get_device_capability(device)) == (8, 0)
+    supported_dtype = (
+        query.dtype in (torch.float8_e4m3fn, torch.float16)
+        if sm80
+        else not envs.VLLM_STEP5_INDEXER_FP8_AS_FP16
+        and query.dtype == torch.float8_e4m3fn
+    )
+    if not supported_dtype or weights.dtype != torch.float32:
+        return "dtype", None
+    if not sm80 and tuple(torch.cuda.get_device_capability(device)) < (8, 9):
         return "capability", None
     if (
         any(s <= 0 for s in query.stride())
@@ -216,19 +227,21 @@ class LayerScorePlan:
         self.rows, self.groups, self.regions = starts[-1], groups, runtime[2]
         self.next_n = 2 if runtime[8] is not None else 1
         self.heads = 4 if self.next_n == 2 else query.shape[2]
-        self.group_rows = 64 // self.heads
+        self.sm80 = tuple(torch.cuda.get_device_capability(query.device)) == (8, 0)
+        self.group_rows = 4 if self.sm80 else 64 // self.heads
         self.compact = _layer_compact(query, starts, self.regions, self.heads, mode)
         # Large G1/H4 batches provide enough spans to cover the device without
         # reloading each span's query and weights in 32 region workers.
         # This compact producer packs raw E4M3 bytes and writes unit scales.
         self.unit_scales_h4 = (
             self.compact
+            and not self.sm80
             and groups == 1
             and self.heads == 4
             and self.rows >= 4096
             and self.regions <= 8192
         )
-        self.grid_cap = 16 if self.unit_scales_h4 else 32
+        self.grid_cap = 8 if self.sm80 else (16 if self.unit_scales_h4 else 32)
         # The large tile reuses each K page across 32 rows. Smaller batches
         # keep 16 rows per span to provide enough independent work.
         if self.unit_scales_h4 and self.rows >= 8192 and self.regions >= 4096:
@@ -367,7 +380,8 @@ class LayerScoreContext:
             mean.ndim != 3
             or mean.shape[1] not in (2, 4, 8)
             or mean.shape[2] != 256
-            or mean.dtype != torch.uint8
+            or mean.dtype
+            != (torch.float16 if self.query.dtype == torch.float16 else torch.uint8)
             or mean.device != self.query.device
             or mean.stride(1) != 256
             or mean.stride(2) != 1
@@ -462,9 +476,11 @@ class LayerScoreContext:
 
         if (
             pages != ((regions + 127) // 128) * 4
-            or packed.dtype != torch.uint8
+            or packed.dtype
+            != (torch.float16 if self.query.dtype == torch.float16 else torch.uint8)
             or packed.device != self.query.device
-            or packed.shape != (len(starts[:-1]) * pages, 32, 1, 260)
+            or packed.shape
+            != (len(starts[:-1]) * pages, 32, 1, 256 + 4 // packed.element_size())
             or not packed.is_contiguous()
         ):
             self.reject("packed_contract")
@@ -493,6 +509,9 @@ class LayerScoreContext:
                 paged_mqa_logits_sm90,
             )
 
+            if tuple(torch.cuda.get_device_capability(self.query.device)) == (8, 0):
+                from vllm_sail.models.step5.ops.soft_fp8 import paged_mqa_logits_sm90
+
             rows, heads = plan.rows, plan.heads
             if plan.compact:
                 self.scores = grouped_paged_logits(
@@ -507,7 +526,7 @@ class LayerScoreContext:
                     plan.next_n,
                     group_rows=plan.group_rows,
                     grid_cap=plan.grid_cap,
-                    warps=4 if plan.group_rows == 32 else 2,
+                    warps=None if plan.sm80 else (4 if plan.group_rows == 32 else 2),
                     groups=self.groups,
                     unit_scales_h4=plan.unit_scales_h4,
                 ).view(self.groups, rows, regions)
@@ -716,24 +735,34 @@ def attach_packed_plan(metadata, runtime, ppu, heads, *, group_rows=None):
     from vllm_sail import envs
 
     setattr(metadata, _PACKED_ATTRIBUTE, None)
-    if envs.VLLM_STEP5_INDEXER_FP8_AS_FP16:
+    import torch
+
+    if not metadata.slot_mapping.is_cuda:
+        return runtime
+    sm80 = tuple(torch.cuda.get_device_capability(metadata.slot_mapping.device)) == (
+        8,
+        0,
+    )
+    if envs.VLLM_STEP5_INDEXER_FP8_AS_FP16 and not sm80:
         return runtime
     if (
         runtime is None
         or not runtime[4]
         or not 512 < runtime[2] <= 2147483647
         or heads not in (4, 8, 16)
-        or (heads == 16 and not _EXPERIMENT.get())
+        or (heads == 16 and not _EXPERIMENT.get() and not sm80)
         or getattr(runtime[4][0], "selected", None) is not None
     ):
         return runtime
     sizes = [m.current.numel() for m in runtime[4]]
     if max(sizes) < 256 or getattr(metadata.query_start_loc_cpu, "is_cuda", False):
         return runtime
-    import torch
-
-    if tuple(torch.cuda.get_device_capability(metadata.slot_mapping.device)) != (8, 9):
+    if not sm80 and tuple(
+        torch.cuda.get_device_capability(metadata.slot_mapping.device)
+    ) != (8, 9):
         return runtime
+    if sm80 and group_rows is None:
+        group_rows = 4
     starts = metadata.query_start_loc_cpu[: metadata.num_actual_reqs + 1].tolist()
     if (
         len(starts) != metadata.num_actual_reqs + 1
@@ -798,7 +827,14 @@ def bind_packed(metadata, runtime, adapter, query, weights, ppu):
                     or (query.shape[2] == 4 and grouped_enabled())
                 )
                 and weights.shape == query.shape[:3]
-                and query.dtype == torch.float8_e4m3fn
+                and query.is_cuda
+                and (
+                    query.dtype == torch.float8_e4m3fn
+                    or (
+                        tuple(torch.cuda.get_device_capability(query.device)) == (8, 0)
+                        and query.dtype == torch.float16
+                    )
+                )
                 and weights.dtype == torch.float32
                 and query.is_cuda
                 and query.device == weights.device == plan.spans.device
@@ -888,9 +924,11 @@ def packed_logits(
         or effective.stride(0) != 1
         or effective.numel() != (end - begin) // (2 if paired else 1)
         or pages != ((regions + 127) // 128) * 4
-        or packed.dtype != torch.uint8
+        or packed.dtype
+        != (torch.float16 if query.dtype == torch.float16 else torch.uint8)
         or packed.device != query.device
-        or packed.shape != (c.plan.requests * pages, 32, 1, 260)
+        or packed.shape
+        != (c.plan.requests * pages, 32, 1, 256 + 4 // packed.element_size())
         or not packed.is_contiguous()
     ):
         return None

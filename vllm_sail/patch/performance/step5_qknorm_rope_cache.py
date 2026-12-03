@@ -77,6 +77,91 @@ def _supported(
 _original = _custom_ops.fused_qknorm_rope_cache
 
 
+def _select_cache_route(sm89_route):
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+        return sm89_route
+
+    @functools.wraps(_original)
+    def sm80_route(
+        qkv,
+        q_weight,
+        k_weight,
+        cos_sin_cache,
+        positions,
+        slot_mapping,
+        key_cache,
+        value_cache,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        rotary_dim,
+        eps,
+        norm_weight_bias=0.0,
+        kv_cache_dtype="auto",
+        k_scale=None,
+        v_scale=None,
+    ):
+        # PPU MODIFICATION: begin — Select the verified independent 810E path at installation.
+        if (
+            envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV
+            and 0 < qkv.shape[0] <= 11264
+            and (num_q_heads, num_kv_heads) in ((16, 1), (16, 2), (8, 2))
+            and _supported(
+                qkv,
+                q_weight,
+                k_weight,
+                cos_sin_cache,
+                positions,
+                slot_mapping,
+                key_cache,
+                value_cache,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                rotary_dim,
+                kv_cache_dtype,
+            )
+        ):
+            q, k = torch.ops.vllm.ppu_step5_qknorm_rope_cache(
+                qkv,
+                q_weight,
+                k_weight,
+                cos_sin_cache,
+                positions,
+                slot_mapping,
+                key_cache,
+                value_cache,
+                num_q_heads,
+                num_kv_heads,
+                rotary_dim,
+                eps,
+                norm_weight_bias,
+            )
+            return q, k, qkv[:, (num_q_heads + num_kv_heads) * head_dim :]
+        return _original(
+            qkv,
+            q_weight,
+            k_weight,
+            cos_sin_cache,
+            positions,
+            slot_mapping,
+            key_cache,
+            value_cache,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            rotary_dim,
+            eps,
+            norm_weight_bias,
+            kv_cache_dtype,
+            k_scale,
+            v_scale,
+        )
+        # PPU MODIFICATION: end
+
+    return sm80_route
+
+
 @patch(
     "vllm._custom_ops",
     "fused_qknorm_rope_cache",
@@ -84,6 +169,7 @@ _original = _custom_ops.fused_qknorm_rope_cache
     affected_versions=">=0.33.0,<0.34.0",
     remove_when="The upstream op matches the PPU Triton path on Step5 shapes.",
 )
+@_select_cache_route
 @functools.wraps(_original)
 def fused_qknorm_rope_cache(
     qkv,

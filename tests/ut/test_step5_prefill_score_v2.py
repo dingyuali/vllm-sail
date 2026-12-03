@@ -24,8 +24,9 @@ from vllm_sail.models.step5.ops import score_pipeline
         (8192, 8192, 1, 4, False, (32, 16, False)),
     ],
 )
+@pytest.mark.parametrize("capability", [(8, 0), (8, 9)])
 def test_prefill_score_plan(
-    monkeypatch, rows, regions, groups, heads, compact, expected
+    monkeypatch, rows, regions, groups, heads, compact, expected, capability
 ):
     tensor = SimpleNamespace(
         reshape=lambda *_: tensor, pin_memory=lambda: tensor, to=lambda *_, **__: tensor
@@ -33,7 +34,11 @@ def test_prefill_score_plan(
     monkeypatch.setitem(
         sys.modules,
         "torch",
-        SimpleNamespace(int32=object(), tensor=lambda *_, **__: tensor),
+        SimpleNamespace(
+            int32=object(),
+            tensor=lambda *_, **__: tensor,
+            cuda=SimpleNamespace(get_device_capability=lambda _: capability),
+        ),
     )
     monkeypatch.setattr(score_pipeline, "_layer_compact", lambda *_: compact)
     monkeypatch.setattr(score_pipeline, "_layer_runtime_key", lambda *_: ())
@@ -46,4 +51,6 @@ def test_prefill_score_plan(
     plan = score_pipeline.LayerScorePlan(
         runtime, (0, rows), [(0, rows, ())], query, groups, "v2"
     )
+    if capability == (8, 0):
+        expected = (8, 4, False)
     assert (plan.grid_cap, plan.group_rows, plan.unit_scales_h4) == expected

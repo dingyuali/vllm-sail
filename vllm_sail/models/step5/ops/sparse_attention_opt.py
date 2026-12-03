@@ -723,13 +723,39 @@ def grouped_paged_logits(
     next_n,
     *,
     group_rows=None,
-    tile=32,
-    grid_cap=32,
-    warps=2,
+    tile=None,
+    grid_cap=None,
+    warps=None,
     groups=1,
     unit_scales_h4=False,
 ):
     """Score validated packed pages. Enable unit scales only for a unit-scale producer."""
+    if query.is_cuda and tuple(torch.cuda.get_device_capability(query.device)) == (
+        8,
+        0,
+    ):
+        from .grouped_scores_sm80 import grouped_paged_logits_sm80
+
+        half = query.dtype == torch.float16
+        return grouped_paged_logits_sm80(
+            query,
+            weights,
+            packed,
+            lengths,
+            spans,
+            regions,
+            pages,
+            heads,
+            next_n,
+            group_rows=4 if group_rows is None else group_rows,
+            tile=(64 if half else 32) if tile is None else tile,
+            grid_cap=8 if grid_cap is None else grid_cap,
+            warps=(8 if heads == 16 and not half else 4) if warps is None else warps,
+            groups=groups,
+        )
+    tile = 32 if tile is None else tile
+    grid_cap = 32 if grid_cap is None else grid_cap
+    warps = 2 if warps is None else warps
     if heads not in (4, 8, 16) or isinstance(heads, bool):
         raise ValueError("unsupported grouped heads")
     group_rows = 64 // heads if group_rows is None else group_rows

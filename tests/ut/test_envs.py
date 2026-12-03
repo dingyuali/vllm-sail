@@ -173,10 +173,11 @@ def test_defaults_and_canonical_snapshot() -> None:
         assert getattr(envs, f"VLLM_PPU_{suffix}") == expected[f"VLLM_SAIL_{suffix}"]
 
 
-def test_mega_moe_mma_type_is_lazy_and_checks_choices(monkeypatch):
-    name = "VLLM_SAIL_MEGA_MOE_MMA_TYPE"
+@pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
+def test_mega_moe_mma_type_is_lazy_and_checks_choices(monkeypatch, prefix):
+    name = prefix + "_MEGA_MOE_MMA_TYPE"
     assert getattr(envs, name) == "fp8xmxfp4"
-    for mode in ("fp8xmxfp4", "bf16xmxfp4", "mxf4xmxf4"):
+    for mode in ("fp8xmxfp4", "bf16xmxfp4", "mxf4xmxf4", "int8xint8"):
         monkeypatch.setenv(name, f" {mode.upper()} ")
         assert getattr(envs, name) == mode
     monkeypatch.setenv(name, "unsupported")

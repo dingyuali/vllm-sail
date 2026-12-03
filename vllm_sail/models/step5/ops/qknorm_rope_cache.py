@@ -451,6 +451,77 @@ def _fused_prepare(
     return q, k
 
 
+def _sm80_launch_config(rows: int, rotary_dim: int) -> tuple[int, int]:
+    if rows <= 32:
+        return 1, 1
+    if rows <= 128:
+        return 4, 4
+    return (4, 1) if rotary_dim == 64 else (8, 4)
+
+
+def _fused_prepare_sm80(
+    qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    rotary_dim: int,
+    eps: float,
+    norm_weight_bias: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use independent token tiles on 810E, outside the M890 paired launcher."""
+    rows = qkv.shape[0]
+    tile, warps = _sm80_launch_config(rows, rotary_dim)
+    if triton.cdiv(rows, tile) > 65535:
+        raise ValueError("SM80 QK token grid exceeds the second launch dimension")
+    q_size, kv_size = num_q_heads * 192, num_kv_heads * 192
+    q = qkv.new_empty((rows, q_size))
+    k = qkv.new_empty((rows, kv_size))
+    if not rows:
+        return q, k
+    _qknorm_rope_cache_kernel[
+        (num_q_heads + 2 * num_kv_heads, triton.cdiv(rows, tile))
+    ](
+        qkv,
+        positions,
+        q_weight,
+        k_weight,
+        cos_sin_cache,
+        q,
+        k,
+        key_cache,
+        value_cache,
+        slot_mapping,
+        qkv.stride(0),
+        cos_sin_cache.stride(0),
+        *key_cache.stride()[:3],
+        *value_cache.stride()[:3],
+        rows,
+        slot_mapping.numel(),
+        Q_SIZE=q_size,
+        KV_SIZE=kv_size,
+        NQ=num_q_heads,
+        NK=num_kv_heads,
+        HEAD_DIM=192,
+        BLOCK_D=256,
+        ROT_DIM=rotary_dim,
+        HALF_ROT=rotary_dim // 2,
+        ROT_DIVIDES=rotary_dim == 64,
+        EPS=eps,
+        WEIGHT_OFFSET=norm_weight_bias,
+        BLOCK_SIZE=key_cache.shape[1],
+        WRITE_CACHE=True,
+        BLOCK_T=tile,
+        num_warps=warps,
+    )
+    return q, k
+
+
 def _fused_prepare_fake(
     qkv: torch.Tensor,
     q_weight: torch.Tensor,
@@ -480,9 +551,14 @@ def register_ops() -> None:
     global _registered
     if _registered:
         return
+    from vllm.platforms import current_platform
+
+    prepare = _fused_prepare
+    if current_platform.is_ppu() and current_platform.is_device_capability(80):
+        prepare = _fused_prepare_sm80
     direct_register_custom_op(
         op_name="ppu_step5_qknorm_rope_cache",
-        op_func=_fused_prepare,
+        op_func=prepare,
         mutates_args=["key_cache", "value_cache"],
         fake_impl=_fused_prepare_fake,
     )

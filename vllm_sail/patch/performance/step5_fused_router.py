@@ -96,6 +96,82 @@ def _install_independent_topk() -> None:
         return topk_weights, topk_indices
 
 
+def _sm80_topk_warps(rows: int) -> int:
+    return 8 if rows <= 64 else 4 if rows <= 384 else 1
+
+
+def _install_independent_topk_sm80() -> None:
+    import functools
+
+    import torch
+    from vllm import envs as vllm_envs
+    from vllm.model_executor.layers.fused_moe.router import fused_topk_bias_router
+
+    from vllm_sail.models.step5.ops.fused_router import _independent_topk_sm80_kernel
+    from vllm_sail.patch.utils import patch
+
+    original = fused_topk_bias_router.vllm_topk_sigmoid
+
+    @patch(
+        fused_topk_bias_router.__name__,
+        "vllm_topk_sigmoid",
+        reason="Reduce small-M latency of standalone Step5 sigmoid Top8 on 810E.",
+        affected_versions=">=0.33.0,<0.34.0",
+        remove_when="Native biased sigmoid TopK matches 810E small-M Triton latency.",
+    )
+    @functools.wraps(original)
+    def topk_sigmoid(
+        topk_weights,
+        topk_indices,
+        token_expert_indices,
+        gating_output,
+        renormalize=False,
+        e_score_correction_bias=None,
+        routed_scaling_factor=1.0,
+    ):
+        # PPU MODIFICATION: begin — Reuse the existing switch for standalone Top8 only.
+        rows = gating_output.shape[0]
+        bias = e_score_correction_bias
+        outputs = (topk_weights, topk_indices, token_expert_indices)
+        if (
+            not envs.VLLM_SAIL_STEP5_FUSED_ROUTER
+            or vllm_envs.VLLM_BATCH_INVARIANT
+            or not 0 < rows <= 512
+            or gating_output.shape != (rows, 352)
+            or gating_output.dtype != torch.float32
+            or not gating_output.is_cuda
+            or bias is None
+            or bias.shape != (352,)
+            or bias.dtype != torch.float32
+            or topk_weights.dtype != torch.float32
+            or topk_indices.dtype not in (torch.int32, torch.int64)
+            or token_expert_indices.dtype != torch.int32
+            or any(t.shape != (rows, 8) for t in outputs)
+            or any(t.device != gating_output.device for t in (bias, *outputs))
+            or not all(t.is_contiguous() for t in (gating_output, bias, *outputs))
+        ):
+            return original(
+                *outputs, gating_output, renormalize, bias, routed_scaling_factor
+            )
+        padding = fused_topk_bias_router._get_padding_mask(rows)
+        if padding is not None:
+            padding = padding.contiguous()
+        _independent_topk_sm80_kernel[(rows,)](
+            gating_output,
+            bias,
+            *outputs,
+            padding,
+            RENORMALIZE=renormalize,
+            SCALING=routed_scaling_factor,
+            IDX64=topk_indices.dtype == torch.int64,
+            HAS_PADDING=padding is not None,
+            num_warps=_sm80_topk_warps(rows),
+            num_stages=2,
+        )
+        return topk_weights, topk_indices
+        # PPU MODIFICATION: end
+
+
 def install() -> None:
     global _installed
     if _installed:
@@ -103,6 +179,13 @@ def install() -> None:
 
     from vllm.platforms import current_platform
 
+    # PPU MODIFICATION: begin — Route at installation; 810E bypasses MegaMoE/GEMM.
+    if current_platform.is_ppu() and current_platform.is_device_capability(80):
+        if envs.VLLM_SAIL_STEP5_FUSED_ROUTER:
+            _install_independent_topk_sm80()
+        _installed = True
+        return
+    # PPU MODIFICATION: end
     if not current_platform.is_ppu() or not current_platform.is_device_capability(89):
         return
 

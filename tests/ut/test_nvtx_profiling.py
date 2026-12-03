@@ -778,7 +778,7 @@ def topk_dump(fake_vllm, monkeypatch, tmp_path):
             return 0
 
         def detach(self):
-            assert self.readable, "不能读取未初始化的缓冲区"
+            assert self.readable, "Cannot read an uninitialized buffer"
             return self
 
         def to(self, *, device, copy):
@@ -820,7 +820,7 @@ def topk_dump(fake_vllm, monkeypatch, tmp_path):
             return self
 
         def __repr__(self):
-            raise AssertionError("不能直接格式化设备 tensor")
+            raise AssertionError("Cannot format a device tensor directly")
 
     torch = types.ModuleType("torch")
     torch.Tensor = Tensor

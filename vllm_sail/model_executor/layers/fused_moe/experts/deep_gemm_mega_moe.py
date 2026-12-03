@@ -21,6 +21,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 import vllm_sail.envs as sail_envs
 from vllm_sail.utils.deep_gemm_mega import (
+    DEEP_GEMM_MMA_TYPES,
     MEGA_MOE_FORMATS,
     check_mega_moe_supported,
     mega_moe_api,
@@ -107,7 +108,10 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
     def _resolve_mma_type(self, weight_format):
         if weight_format != MEGA_MOE_MXFP4:
             raise ValueError("SAIL MegaMoE requires MXFP4 weights.")
-        return sail_envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE
+        mma_type = sail_envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE
+        if mma_type == "int8xint8":
+            raise ValueError("SAIL int8xint8 requires Step5 INT8 W8A8 expert weights")
+        return mma_type
 
     @property
     def l1_weights(self):
@@ -250,7 +254,7 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
                 self.top_k,
                 self.hidden_size,
                 self.intermediate_size,
-                mma_type=self.mma_type,
+                mma_type=DEEP_GEMM_MMA_TYPES[self.mma_type],
                 activation=self.activation.name,
             )
         return self._symm_buffers[key]
@@ -300,7 +304,7 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             buf_topk_idx=buffer.topk_idx,
             buf_topk_weights=buffer.topk_weights,
             num_tokens=tokens,
-            mma_type=self.mma_type,
+            mma_type=DEEP_GEMM_MMA_TYPES[self.mma_type],
         )
         output = torch.empty_like(x, dtype=torch.bfloat16)
         # Every EP rank participates, including ranks with zero local tokens.

@@ -68,6 +68,49 @@ def test_step5_fused_router(monkeypatch, rows, renormalize):
         )
 
 
+@pytest.mark.parametrize("rows", [32, 128, 1280])
+@pytest.mark.parametrize("renormalize", [False, True])
+@pytest.mark.parametrize("explicit_padding", [False, True])
+def test_fused_router_padding_zeroes_weights(
+    monkeypatch, rows, renormalize, explicit_padding
+):
+    """MegaMoE keeps zero weights for split-K/native routes and explicit masks."""
+    import torch
+    from vllm.model_executor.layers.fused_moe.router import fused_topk_bias_router
+    from vllm.platforms import current_platform
+
+    import vllm_sail
+
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(89):
+        pytest.skip("Requires Zhenwu M890 (PPU SM89)")
+    monkeypatch.setenv("VLLM_SAIL_STEP5_FUSED_ROUTER", "1")
+    vllm_sail.register_out_of_tree()
+    from vllm_sail.models.step5.ops import fused_router
+
+    x = torch.ones(rows, 4096, device="cuda", dtype=torch.bfloat16)
+    bf16_weight = torch.zeros(352, 4096, device="cuda", dtype=torch.bfloat16)
+    weight = bf16_weight.float()
+    bias = torch.arange(352, device="cuda", dtype=torch.float32) / 512
+    padding = torch.zeros(rows, device="cuda", dtype=torch.bool)
+    padding[-1] = True
+    monkeypatch.setattr(fused_router, "_get_padding_mask", lambda _: None)
+    monkeypatch.setattr(fused_topk_bias_router, "_get_padding_mask", lambda _: None)
+    op = torch.ops.vllm.ppu_step5_fused_router
+    args = (x, weight, bf16_weight, bias, renormalize, 2.0)
+    expected_w, expected_i = op(*args)
+    expected_w[padding] = 0
+    expected_i[padding] = -1
+    # The explicit rank-local mask must override the global mask.
+    global_padding = ~padding if explicit_padding else padding
+    monkeypatch.setattr(fused_router, "_get_padding_mask", lambda _: global_padding)
+    monkeypatch.setattr(
+        fused_topk_bias_router, "_get_padding_mask", lambda _: global_padding
+    )
+    actual_w, actual_i = op(*args, padding if explicit_padding else None)
+    torch.testing.assert_close(actual_w, expected_w, atol=0, rtol=0)
+    torch.testing.assert_close(actual_i, expected_i, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("parallel", [False, True])
 def test_step5_router_nan_matches_independent_topk(parallel):
     import torch

@@ -37,6 +37,8 @@ from vllm.models.step5.nvidia.ops import (
     summary_update as _summary,
 )
 
+from vllm.platforms import current_platform
+
 from vllm_sail.models.step5.ops import soft_fp8
 from vllm_sail.models.step5.ops.joint_prepare import JointPrepareLaunch, _joint_prepare
 from vllm_sail.patch.utils import patch
@@ -46,7 +48,8 @@ _REASON = (
     "PPU 1.0 (SM 8.0) Triton lacks FP8 instructions and arguments; Step5 indexer "
     "mode 0 stores E4M3 as bytes with software conversion, and mode 1 stores "
     "E4M3-quantized values as FP16. An independent opt-in direct scorer retains "
-    "the original dot and four FP32 FMA chains on PPU SM89. Joint preparation "
+    "the original dot and four FP32 FMA chains on PPU SM89; SM80 v1 uses a "
+    "separately gated H8 scorer with 64-region staging. Joint preparation "
     "also supports opt-in lane-streaming norm and cache/token-aware warps for "
     "validated TP4 MTP geometry."
 )
@@ -66,6 +69,14 @@ def _install(module: str, name: str, replacement) -> None:
         affected_versions=_AFFECTED,
         remove_when=_REMOVE_WHEN,
     )(replacement)
+
+
+def _direct_launcher(upstream):
+    if current_platform.is_ppu() and current_platform.is_device_capability(80):
+        from vllm_sail.models.step5.ops.direct_scores_sm80 import SM80DirectScoresLaunch
+
+        return SM80DirectScoresLaunch(upstream, soft_fp8._direct_scores, byte_args=(0,))
+    return soft_fp8.DirectScoresLaunch(upstream, soft_fp8._direct_scores, byte_args=(0,))
 
 
 # Device helpers: resolved by upstream kernels through module globals.
@@ -106,9 +117,7 @@ _install(
 _install(
     "vllm.models.step5.nvidia.ops.sparse_indexer_scores",
     "_direct_scores",
-    soft_fp8.DirectScoresLaunch(
-        _scores._direct_scores, soft_fp8._direct_scores, byte_args=(0,)
-    ),
+    _direct_launcher(_scores._direct_scores),
 )
 _install(
     "vllm.models.step5.nvidia.ops.sparse_indexer_scores",

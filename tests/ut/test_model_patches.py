@@ -27,6 +27,7 @@ import sys
 import pytest
 
 from tests.support.source import PACKAGE_ROOT, assert_accepts_upstream_keywords
+from tests.ut.test_step5_decode_score_v2 import _direct_launch_fixture
 
 MODELS_PATCH_DIR = (
     pathlib.Path(__file__).parents[2] / "vllm_sail" / "patch" / "enhancement" / "models"
@@ -686,9 +687,9 @@ def test_step5_store_value_modes_on_cpu(dtype):
     torch = pytest.importorskip("torch")
     namespace = dict(
         tl=SimpleNamespace(float16=torch.float16),
-        encode_e4m3=lambda x: x.clamp(-448, 448)
-        .to(torch.float8_e4m3fn)
-        .view(torch.uint8),
+        encode_e4m3=lambda x: (
+            x.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+        ),
         e4m3_to_fp16=lambda x: x.view(torch.float8_e4m3fn).to(torch.float16),
     )
     _load_step5_soft_bodies(["_indexer_store_value"], namespace)
@@ -1244,6 +1245,169 @@ def test_joint_borrowed_bodies_preserve_unmodified_upstream(upstream_source_root
                 )
             ]
     assert ast.dump(local) == ast.dump(original)
+
+
+def _sm80_direct_fixture(
+    monkeypatch, *, storage="half", tokens=8, groups=1, query_len=1
+):
+    launch, _, base = _direct_launch_fixture(monkeypatch, capability=(8, 0))
+    namespace = base._eligible.__globals__
+    torch = namespace["torch"]
+    torch.int32, torch.int64, torch.bool = "i32", "i64", "bool"
+    tensor = torch.Tensor
+    rows, requests, capacity = tokens * groups, tokens // query_len, 131072
+    args = [
+        tensor(storage, (tokens, groups, 8, 256), (groups * 2048, 2048, 256, 1)),
+        tensor("float", (tokens, groups, 8), (groups * 8, 8, 1)),
+        tensor("half" if storage == "half" else "byte", (100, 8, 256), (2048, 256, 1)),
+        tensor("i32", (requests, 16384), (16384, 1)),
+        tensor("i64", (tokens,), (2,)),
+        tensor("i64", (requests,), (2,)),
+        tensor("float", (rows, capacity), (capacity, 1)),
+        *[
+            tensor(dtype, (rows,), (1,))
+            for dtype in ("bool", "i64", "i64", "i32", "i32")
+        ],
+        groups * 2048,
+        2048,
+        groups * 8,
+        8,
+        16384,
+        16384,
+        2,
+        2,
+        100,
+        8,
+        2048,
+        capacity,
+        capacity,
+        8,
+        128,
+        16,
+        groups,
+        query_len,
+    ]
+    path = PACKAGE_ROOT / "vllm_sail/models/step5/ops/direct_scores_sm80.py"
+    node = next(
+        n
+        for n in ast.parse(path.read_text()).body
+        if isinstance(n, ast.ClassDef) and n.name == "SM80DirectScoresLaunch"
+    )
+    exec(
+        compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
+    )
+    cls = namespace["SM80DirectScoresLaunch"]
+    monkeypatch.setattr(
+        cls, "_sm80_kernel", staticmethod(lambda: type(launch.ppu)("sm80"))
+    )
+    return cls(launch.upstream, launch.ppu, (0,)), args
+
+
+@pytest.mark.parametrize("storage", ["half", "fp8", "byte"])
+@pytest.mark.parametrize(
+    "tokens,groups,query_len", [(1, 1, 1), (64, 1, 4), (128, 3, 4)]
+)
+def test_sm80_direct_mode_is_lazy_and_preserves_arguments(
+    monkeypatch, storage, tokens, groups, query_len
+):
+    launch, args = _sm80_direct_fixture(
+        monkeypatch, storage=storage, tokens=tokens, groups=groups, query_len=query_len
+    )
+    original = tuple(args)
+    run = launch[(16, tokens * groups)]
+    for mode in ("v0", "v1", "v2", "v1", "v0"):
+        monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", mode)
+        name, grid, actual, options = run(
+            *args, num_warps=8, num_stages=3, enable_fp_fusion=False
+        )
+        fast = mode == "v1"
+        assert name == ("sm80" if fast else "software")
+        assert grid == ((16 * tokens * groups,) if fast else (16, tokens * groups))
+        assert actual[0].dtype == ("half" if storage == "half" else "byte")
+        assert options == dict(
+            num_warps=4 if fast else 8,
+            num_stages=(1 if storage == "half" else 2) if fast else 3,
+            enable_fp_fusion=False,
+        )
+        assert tuple(args) == original
+        assert all(actual[i] is args[i] for i in range(1, 30) if i != 27)
+
+
+@pytest.mark.parametrize("index", list(range(12, 30)))
+def test_sm80_direct_unverified_scalar_contract_keeps_baseline(monkeypatch, index):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v1")
+    launch, args = _sm80_direct_fixture(monkeypatch)
+    args[index] += 1
+    assert launch[(16, 8)](*args, num_warps=4)[0] == "software"
+
+
+@pytest.mark.parametrize(
+    "index,attribute,value",
+    [
+        (0, "dtype", "bf16"),
+        (1, "dtype", "half"),
+        (2, "dtype", "byte"),
+        (3, "strides", (16384, 2)),
+        (4, "shape", (7,)),
+        (5, "dtype", "float"),
+        (6, "strides", (131072, 2)),
+        (7, "dtype", "i64"),
+        (8, "strides", (2,)),
+        (9, "device", "cuda:1"),
+        (10, "shape", (7,)),
+        (11, "is_cuda", False),
+    ],
+)
+def test_sm80_direct_unverified_tensor_contract_keeps_baseline(
+    monkeypatch, index, attribute, value
+):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v1")
+    launch, args = _sm80_direct_fixture(monkeypatch)
+    setattr(args[index], attribute, value)
+    assert launch[(16, 8)](*args, num_warps=4)[0] == "software"
+
+
+@pytest.mark.parametrize(
+    "capability,ppu,expected",
+    [(80, True, "sm80"), (89, True, "original"), (80, False, "original")],
+)
+def test_direct_installs_architecture_once_without_changing_sm89(
+    monkeypatch, capability, ppu, expected
+):
+    import sys
+    from types import SimpleNamespace
+
+    def factory(label):
+        return lambda *args, **kwargs: (label, args, kwargs)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_sail.models.step5.ops.direct_scores_sm80",
+        SimpleNamespace(SM80DirectScoresLaunch=factory("sm80")),
+    )
+    path = PACKAGE_ROOT / "vllm_sail/patch/enhancement/models/step5_soft_fp8.py"
+    node = next(
+        n
+        for n in ast.parse(path.read_text()).body
+        if isinstance(n, ast.FunctionDef) and n.name == "_direct_launcher"
+    )
+    namespace = dict(
+        current_platform=SimpleNamespace(
+            is_ppu=lambda: ppu, is_device_capability=lambda c: c == capability
+        ),
+        soft_fp8=SimpleNamespace(
+            DirectScoresLaunch=factory("original"), _direct_scores="baseline"
+        ),
+    )
+    exec(
+        compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
+    )
+    name, args, kwargs = namespace["_direct_launcher"]("upstream")
+    assert (name, args, kwargs) == (
+        expected,
+        ("upstream", "baseline"),
+        {"byte_args": (0,)},
+    )
 
 
 def _mock_is_ppu(platform, value: bool):

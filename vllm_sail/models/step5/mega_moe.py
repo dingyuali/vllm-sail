@@ -41,15 +41,14 @@ from vllm_sail.models.step5.expert_layout import (
     build_replica_table,
     remap_topk_ids,
 )
-from vllm_sail.utils.deep_gemm_mega import mega_moe_api
+from vllm_sail.utils.deep_gemm_mega import (
+    DEEP_GEMM_MMA_TYPES,
+    is_int8_w8a8_scheme,
+    mega_moe_api,
+)
 
 _FP8_CHANNELWISE = "fp8_channelwise"
-_MMA_TYPES = {
-    "fp8xfp8": "fp8xfp8",
-    "mxf4xmxf4": "fp4xfp4",
-    "fp8xmxfp4": "fp8xfp4",
-    "bf16xmxfp4": "bf16xfp4",
-}
+_INT8_CHANNELWISE = "int8_channelwise"
 logger = init_logger(__name__)
 
 
@@ -74,6 +73,48 @@ def _fp8_channelwise_config(quant_config, prefix, experts):
         and weight.strategy == QuantizationStrategy.CHANNEL
         and activation.strategy == QuantizationStrategy.TOKEN
     )
+
+
+def _int8_channelwise_config(quant_config, prefix, experts):
+    from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+        should_ignore_layer,
+    )
+
+    if quant_config.quant_format != "int-quantized":
+        return False
+    parent = prefix.removesuffix(".routed_experts")
+    candidates = (prefix, parent)
+    if any(
+        should_ignore_layer(
+            name,
+            ignore=quant_config.ignore,
+            fused_mapping=quant_config.packed_modules_mapping,
+        )
+        for name in candidates
+    ):
+        return False
+    for bank in ("w13_weight", "w2_weight"):
+        if any(
+            should_ignore_layer(
+                f"{name}.{bank}",
+                ignore=quant_config.ignore,
+                fused_mapping=quant_config.packed_modules_mapping,
+            )
+            for name in candidates
+        ):
+            return False
+        scheme = quant_config.get_scheme_dict(experts, layer_name=f"{prefix}.{bank}")
+        if scheme is None:
+            scheme = quant_config.get_scheme_dict(experts, layer_name=prefix)
+        if scheme is None:
+            scheme = quant_config.target_scheme_map.get("RoutedExperts")
+        if scheme is None:
+            scheme = quant_config.target_scheme_map.get("Linear")
+        if not is_int8_w8a8_scheme(scheme):
+            return False
+        if (scheme.get("format") or quant_config.quant_format) != "int-quantized":
+            return False
+    return True
 
 
 class PPUStep5BF16SimulationRouter(RoutingSimulatorRouter):
@@ -197,14 +238,21 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
         if isinstance(quant_config, Mxfp4Config):
             weight_format = MEGA_MOE_MXFP4
         elif isinstance(quant_config, CompressedTensorsConfig) and (
-            _fp8_channelwise_config(quant_config, prefix, self)
+            _int8_channelwise_config(quant_config, prefix, self)
+        ):
+            if not 1 <= top_k <= 16:
+                raise ValueError("Step5 INT8 MegaMoE requires top-k in [1, 16]")
+            weight_format = _INT8_CHANNELWISE
+        elif isinstance(quant_config, CompressedTensorsConfig) and (
+            quant_config.quant_format != "int-quantized"
+            and _fp8_channelwise_config(quant_config, prefix, self)
         ):
             if not 1 <= top_k <= 16:
                 raise ValueError("Step5 FP8 MegaMoE requires top-k in [1, 16]")
             weight_format = _FP8_CHANNELWISE
         else:
             raise ValueError(
-                "SAIL Step5 MegaMoE requires MXFP4 or channelwise FP8 weights"
+                "SAIL Step5 MegaMoE requires MXFP4, channelwise FP8 or INT8 W8A8 weights"
             )
         if activation not in ("silu", "swiglustep"):
             raise ValueError(f"Unsupported Step5 MegaMoE activation: {activation}")
@@ -214,6 +262,8 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
         logical_experts = num_experts
         self.static_expert_ids = None
         if envs.VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS:
+            if weight_format == _INT8_CHANNELWISE:
+                raise ValueError("Step5 INT8 MegaMoE does not support static replicas")
             if group.size() != 64 or num_experts != 352:
                 raise ValueError(
                     "Static Step5 experts require EP64 and 352 logical experts"
@@ -243,6 +293,9 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
             raise ValueError("Step5 requires a MegaMoE mode supporting SwiGLU")
         self.activation.name = "swiglu_step" if activation == "swiglustep" else "swiglu"
         self.quant_method = _MegaMoEMethod()
+        if self.mma_type == "int8xint8":
+            self.w13_weight_scale.quant_method = "channel"
+            self.w2_weight_scale.quant_method = "channel"
         self.ready = False
         self.pool = None
         self.register_buffer("_padding_id", None, persistent=False)
@@ -286,7 +339,7 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
         if not self.ready:
             api = mega_moe_api(self.mma_type)
             weights = self._kernel_weights(api)
-            if self.mma_type == "fp8xfp8":
+            if self.mma_type in ("fp8xfp8", "int8xint8"):
                 # Release checkpoint-layout banks after the one-time transform.
                 for bank, (weight, scale) in zip(("w13", "w2"), weights, strict=True):
                     getattr(self, f"{bank}_weight").data = weight
@@ -365,38 +418,59 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
         logger.info_once("Step5 UltraEP replica weights enabled", scope="process")
 
     def _resolve_mma_type(self, weight_format):
+        if weight_format == _INT8_CHANNELWISE:
+            return "int8xint8"
+        if envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE == "int8xint8":
+            raise ValueError("Step5 int8xint8 requires INT8 W8A8 expert weights")
         if weight_format == _FP8_CHANNELWISE:
             return "fp8xfp8"
         return super()._resolve_mma_type(weight_format)
 
+    def _kernel_weights(self, api):
+        if self.mma_type == "int8xint8" and (
+            self.eplb_state.logical_to_physical_map is not None
+        ):
+            raise NotImplementedError("Step5 INT8 MegaMoE does not support EPLB")
+        return super()._kernel_weights(api)
+
     def _register_weight(self, name, shape, spec):
-        if self.mma_type != "fp8xfp8":
+        if self.mma_type not in ("fp8xfp8", "int8xint8"):
             return super()._register_weight(name, shape, spec)
         experts, rows, _ = shape
+        int8 = self.mma_type == "int8xint8"
         self.register_parameter(
             f"{name}_weight",
             torch.nn.Parameter(
-                torch.empty(shape, dtype=torch.float8_e4m3fn), requires_grad=False
+                torch.empty(shape, dtype=torch.int8 if int8 else torch.float8_e4m3fn),
+                requires_grad=False,
             ),
         )
         self.register_parameter(
             f"{name}_weight_scale",
             torch.nn.Parameter(
-                torch.empty((experts, rows, 1), dtype=torch.float32),
+                torch.empty(
+                    (experts, rows) if int8 else (experts, rows, 1),
+                    dtype=torch.float32,
+                ),
                 requires_grad=False,
             ),
         )
 
     def _load_weight(self, dst, src, shard_id, is_scale):
-        if self.mma_type != "fp8xfp8":
+        if self.mma_type not in ("fp8xfp8", "int8xint8"):
             return super()._load_weight(dst, src, shard_id, is_scale)
+        if shard_id not in ("w1", "w2", "w3"):
+            raise ValueError(f"Unsupported expert shard id: {shard_id}")
         if shard_id != "w2":
             dst = dst.chunk(2, dim=0)[0 if shard_id == "w1" else 1]
-        if is_scale and src.ndim == 1:
-            src = src.unsqueeze(-1)
+        if is_scale:
+            if self.mma_type == "int8xint8" and src.ndim == 2 and src.shape[-1] == 1:
+                src = src.squeeze(-1)
+            elif self.mma_type == "fp8xfp8" and src.ndim == 1:
+                src = src.unsqueeze(-1)
         if src.shape != dst.shape or src.dtype != dst.dtype:
             raise ValueError(
-                f"Invalid Step5 FP8 {shard_id} tensor: expected "
+                f"Invalid Step5 {self.mma_type} {shard_id} tensor: expected "
                 f"{tuple(dst.shape)} {dst.dtype}, got {tuple(src.shape)} {src.dtype}"
             )
         dst.copy_(src)
@@ -480,7 +554,7 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
                     self.top_k,
                     self.hidden_size,
                     self.intermediate_size,
-                    mma_type=_MMA_TYPES[self.mma_type],
+                    mma_type=DEEP_GEMM_MMA_TYPES[self.mma_type],
                     activation=self.activation.name,
                 )
             self._padding_id = torch.full(
@@ -589,7 +663,7 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
             buf_topk_idx=buffer.topk_idx,
             buf_topk_weights=buffer.topk_weights,
             num_tokens=tokens,
-            mma_type=_MMA_TYPES[self.mma_type],
+            mma_type=DEEP_GEMM_MMA_TYPES[self.mma_type],
         )
         output = torch.empty_like(x)
         getattr(api, self.mma_format.kernel)(

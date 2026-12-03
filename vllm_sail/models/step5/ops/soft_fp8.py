@@ -670,6 +670,57 @@ class ByteFP8Launch:
         self.__name__ = getattr(upstream, "__name__", type(self).__name__)
         self.__doc__ = getattr(upstream, "__doc__", None)
 
+    @staticmethod
+    def _sm80_indexer_eligible(args, kwargs):
+        """Accept verified standalone BF16 indexer contracts; fall back for CSA/layouts."""
+        if (
+            len(args) != 35
+            or args[16]
+            or not 1024 <= args[29] <= 11264
+            or args[26] not in (4, 8)
+            or tuple(args[27:29]) != (8, 1)
+            or args[30] not in (32, 64)
+            or args[33] != 1.0
+            or kwargs.get("enable_fp_fusion", False) is not False
+        ):
+            return False
+        q, k, w = args[:3]
+        if not all(isinstance(t, torch.Tensor) for t in args[:11]):
+            return False
+        if any(t.device != q.device or not t.is_cuda for t in args[:11]):
+            return False
+        tokens, heads = args[29], args[26]
+        if (
+            q.shape != (tokens, heads * 256)
+            or k.shape != (tokens, 256)
+            or w.shape != (tokens, heads)
+            or any(t.stride(-1) != 1 for t in (q, k, w))
+            or tuple(t.stride(0) for t in (q, k, w)) != tuple(args[23:26])
+            or any(t.stride(0) < t.shape[1] for t in (q, k, w))
+            or any(args[i].dtype != torch.bfloat16 for i in (0, 1, 3, 4, 5, 6, 9))
+            or any(
+                not args[i].is_contiguous() or args[i].numel() != 256 for i in (3, 4, 5)
+            )
+            or w.dtype != torch.float32
+            or args[10].dtype != torch.float32
+            or args[8].dtype not in (torch.float16, torch.uint8)
+            or (heads == 8 and args[8].dtype == torch.uint8 and tokens < 2048)
+            or args[7].dtype not in (torch.int32, torch.int64)
+            or not args[7].is_contiguous()
+            or args[7].numel() < tokens
+            or args[6].ndim != 2
+            or args[6].stride(1) != 1
+            or args[6].stride(0) != args[31]
+            or args[6].shape[1] < args[30]
+        ):
+            return False
+        return all(
+            t.is_contiguous() and t.numel() == size
+            for t, size in zip(
+                args[8:11], (tokens * 8 * 256, tokens * 256, tokens * 8), strict=False
+            )
+        )
+
     def __getitem__(self, grid):
         byte_args = self.byte_args
 
@@ -701,6 +752,28 @@ class ByteFP8Launch:
                 and args[28] == 1
                 and args[30] in (32, 64)
             ):
+                if (
+                    current_platform.is_device_capability(80)
+                    and envs.VLLM_SAIL_STEP5_INDEXER_PER_TOKEN
+                    and self._sm80_indexer_eligible(args, kwargs)
+                ):
+                    from vllm_sail.models.step5.ops.indexer_per_token_sm80 import (
+                        _indexer_per_token_sm80,
+                    )
+
+                    return _indexer_per_token_sm80[(args[29],)](
+                        *args[:11],
+                        args[29],
+                        *args[23:26],
+                        args[26],
+                        args[30],
+                        args[31],
+                        args[32],
+                        args[34],
+                        1,
+                        num_warps=1,
+                        enable_fp_fusion=False,
+                    )
                 # The opt-in port keeps v0.23 norm and RoPE rounding.
                 if (
                     not args[16]

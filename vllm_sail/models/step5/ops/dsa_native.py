@@ -65,21 +65,23 @@ def _submit_attention(op, kind, *args):
     )
     values = dict(zip(names, args, strict=False))
     impl = "step5_dsa_native_" + kind
+    branch = "native_sm80" if kind == "prefill_sm80" else "native_20261110"
+    phase = "prefill" if kind == "prefill_sm80" else kind
     return trace_call(
         "attention",
         impl,
-        "native_20261110",
+        branch,
         values,
         lambda: trace_call(
             "attention",
             impl,
-            "native_20261110",
+            branch,
             values,
             lambda: op(*args),
             scope="kernel",
-            pd_type=kind,
+            pd_type=phase,
         ),
-        pd_type=kind,
+        pd_type=phase,
     )
 
 
@@ -148,14 +150,26 @@ def record_route(kind, branch, reason, stage, context=None):
         extension=getattr(extension, "__file__", None),
         counter_scope="host routing only, not device hits",
     )
-    emit = logger.warning if branch != "native_20261110" else logger.info
+    emit = (
+        logger.info if branch in ("native_20261110", "native_sm80") else logger.warning
+    )
     emit("Step5 DSA native route (not a device hit): %s", route)
 
 
-def device_reason(device):
+def prefill_op_kind(device):
+    return (
+        "prefill_sm80"
+        if tuple(torch.cuda.get_device_capability(device)) == (8, 0)
+        else "prefill"
+    )
+
+
+def device_reason(device, *, prefill=False):
     if torch.device(device).type != "cuda":
         return "device"
     try:
+        if prefill and tuple(torch.cuda.get_device_capability(device)) == (8, 0):
+            return None
         if tuple(torch.cuda.get_device_capability(device)) != (
             8,
             9,
@@ -194,10 +208,16 @@ def candidate_reason(shape, dtype, device, block, width, scale):
         return "bf16"
     if not valid_scale(scale):
         return "scale"
-    reason = device_reason(device)
+    reason = device_reason(device, prefill=True)
     if reason is not None:
         return reason
-    return "missing_op" if compiled_op("prefill") is None else None
+    kind = prefill_op_kind(device)
+    if kind == "prefill_sm80":
+        from vllm_sail import envs
+
+        if envs.VLLM_SAIL_STEP5_DSA_PREFILL_FP8:
+            return "sm80_fp8_prefill"
+    return "missing_op" if compiled_op(kind) is None else None
 
 
 def plan_reason(metadata, n, lengths, layout, positions, slots, scale):
@@ -256,7 +276,7 @@ def _tensor_capacity_reason(t, name):
     return name + "_address_capacity" if span > (2**63 - 1) // 8 else None
 
 
-def reference_reason(q, cache, regions, table, out, *, width=None):
+def reference_reason(q, cache, regions, table, out, *, width=None, prefill=False):
     """Mirror _supports_inputs/supports_paged_attention of 20261110/ppu_sparse.py.
 
     positions is not in the reference public input table; regions=None is only for
@@ -304,14 +324,18 @@ def reference_reason(q, cache, regions, table, out, *, width=None):
     for t in (q, out):
         if t.stride(2) != 1 or t.stride(0) % 2 or t.stride(1) % 2 or t.data_ptr() % 4:
             return "query_output_alignment"
-    return device_reason(q.device)
+    return device_reason(q.device, prefill=prefill)
 
 
-def common_reason(q, cache, regions, table, pos, out, scale, *, width=None):
+def common_reason(
+    q, cache, regions, table, pos, out, scale, *, width=None, prefill=False
+):
     """Rejection model: reference admission contract + normalized positions +
     current kernel safety checks.
     """
-    reason = reference_reason(q, cache, regions, table, out, width=width)
+    reason = reference_reason(
+        q, cache, regions, table, out, width=width, prefill=prefill
+    )
     if reason:
         return reason
     # The reference prefill converts to int64/contiguous before launch; this
@@ -381,7 +405,9 @@ def prefill_reason(
     *,
     width=None,
 ):
-    reason = common_reason(q, cache, regions, table, pos, out, scale, width=width)
+    reason = common_reason(
+        q, cache, regions, table, pos, out, scale, width=width, prefill=True
+    )
     if reason:
         return reason
     if (
@@ -497,6 +523,7 @@ class NativePrefill:
             raise ValueError("query_tile must be one of 0/1/2/4/8")
         self.query_tile = query_tile
         self.query_shape = tuple(query_shape)
+        self.device = device
         self.region_count = region_count
         self.scale = float(scale)
         self.host_positions = tuple(int(x) for x in host_positions)
@@ -556,7 +583,10 @@ class NativePrefill:
     def bind(self, query, cache, table, starts, output, k_scale, v_scale):
         if self._bound is not None:
             raise RuntimeError("native prefill cannot be bound twice")
-        if compiled_op("prefill") is None:
+        reason = device_reason(query.device, prefill=True)
+        if reason is not None:
+            return reason
+        if compiled_op(prefill_op_kind(query.device)) is None:
             return "missing_op"
         n = self.query_shape[0]
         if (
@@ -591,6 +621,7 @@ class NativePrefill:
             output[:n],
             self.scale,
             width=self.region_count,
+            prefill=True,
         )
         if reason:
             return reason
@@ -684,6 +715,7 @@ class NativePrefill:
                 self.positions[start:end],
                 output[start:end],
                 self.scale,
+                prefill=True,
             )
             if reason:
                 raise ValueError("native selection contract failed: " + reason)
@@ -705,12 +737,12 @@ class NativePrefill:
         )
         if reason:
             raise ValueError("native launch contract failed: " + reason)
-        op = compiled_op("prefill")
+        op = compiled_op(prefill_op_kind(query.device))
         if op is None:
             raise RuntimeError("native op became unavailable after binding")
         _submit_attention(
             op,
-            "prefill",
+            prefill_op_kind(query.device),
             query,
             cache,
             regions,
@@ -764,7 +796,7 @@ class NativePrefill:
             )
             if reason:
                 raise ValueError("native batched launch contract failed: " + reason)
-            op = compiled_op("prefill")
+            op = compiled_op(prefill_op_kind(query.device))
             if op is None:
                 raise RuntimeError("native op became unavailable after binding")
             # Never resubmit, even after a failed launch; the outer finally releases.
@@ -780,7 +812,7 @@ class NativePrefill:
     ):
         return _submit_attention(
             op,
-            "prefill",
+            prefill_op_kind(query.device),
             query,
             cache,
             regions,

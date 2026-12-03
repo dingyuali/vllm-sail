@@ -496,3 +496,37 @@ def utilization(work, elapsed_us, bf16_tflops=None, hbm_gbps=None):
                 result[f"logical_{direction}_gbps"] / peak(hbm_gbps, "HBM peak") * 100
             )
     return result
+
+
+def prefill_lifecycle_case(heads=16, block=64, *, scored=True, rows=4097):
+    """Synthetic requests exercising the real 4096-row chunk boundary and tail."""
+    query_lens = [rows // 3, rows - rows // 3]
+    seq_lens = [8192, 6145] if scored else [3072, 4096]
+    width = (max(seq_lens) + block - 1) // block
+    pages = sum((length + block - 1) // block for length in seq_lens) + 7
+    tensors = {
+        "query": ([rows, heads, 192], "bfloat16"),
+        "output": ([rows, heads, 192], "bfloat16"),
+        "kv_cache": ([pages, 1, block, 384], "bfloat16"),
+        "dsa_proxy_query": ([rows, 1, 8, 256], "float8_e4m3fn"),
+        "dsa_proxy_key": ([rows, 1, 256], "bfloat16"),
+        "dsa_proxy_weights": ([rows, 1, 8], "float32"),
+        "dsa_proxy_z": ([rows, 1, 256], "bfloat16"),
+        "block_table": ([2, width], "int32"),
+        "seq_lens": ([2], "int32"),
+        "slot_mapping": ([rows], "int64"),
+        "query_start_loc": ([3], "int32"),
+    }
+    case = dict(
+        schema=1,
+        id=f"lifecycle_h{heads}_b{block}_{scored}_{rows}",
+        pd_type="prefill",
+        backend_label="synthetic_lifecycle",
+        tensors={
+            name: dict(shape=shape, dtype="torch." + dtype)
+            for name, (shape, dtype) in tensors.items()
+        },
+    )
+    return resolve_case(
+        case, dict(query_lens=query_lens, seq_lens=seq_lens, topk=512, seed=2914)
+    )

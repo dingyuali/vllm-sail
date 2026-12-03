@@ -210,3 +210,86 @@ def test_large_shape_keeps_joint(monkeypatch):
     monkeypatch.setattr(split_mod, "_split_prepare", lambda *a, **kw: calls.append(1))
     joint_mod.qkv_indexer_norm_rope(*args, main_inputs=main_inputs)
     assert not calls
+
+
+@pytest.mark.parametrize("tokens", [1, 4, 32, 64, 128])
+@pytest.mark.parametrize("half", [False, True])
+@pytest.mark.parametrize("csa", [False, True])
+def test_sm80_split_exact_outputs_cache_and_graph(monkeypatch, tokens, half, csa):
+    """Cover all 810E outputs; poison output/cache before graphs to detect skipped work."""
+    import torch
+    from vllm.platforms import current_platform
+
+    import vllm_sail
+
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+        pytest.skip("Requires a Zhenwu 810E PPU")
+    monkeypatch.setenv("VLLM_STEP5_INDEXER_FP8_AS_FP16", str(int(half)))
+    vllm_sail.register_out_of_tree()
+    from vllm.models.step5.nvidia.ops import qkv_indexer_norm_rope as joint_mod
+
+    from vllm_sail.models.step5.ops import decode_split_prep as split_mod
+
+    args, main, state = _inputs(tokens, half, csa)
+    args = (*args[:8], 1e-5, True)
+    main = (main[0], main[1].float(), main[2].float(), *main[3:10], 1e-5, *main[11:])
+    kwargs = {"main_inputs": main}
+    if state is not None:
+        kwargs.update(
+            decode_cache=state.cache,
+            decode_ring=state.ring,
+            decode_z=state.z,
+            decode_slots=state.slots,
+        )
+    monkeypatch.setenv("VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV", "0")
+    for _ in range(2):
+        joint_mod.qkv_indexer_norm_rope(*args, **kwargs)
+    reference = joint_mod.qkv_indexer_norm_rope(*args, **kwargs)
+    expected = [x.detach().cpu().contiguous().view(torch.uint8) for x in reference]
+    expected_cache = [x.detach().cpu().view(torch.uint8) for x in main[5:7]]
+    expected_csa = (
+        []
+        if state is None
+        else [
+            x.detach().cpu().view(torch.uint8)
+            for x in (state.cache.mean, state.ring.rows)
+        ]
+    )
+    monkeypatch.setenv("VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV", "1")
+    calls = []
+    original = split_mod._split_prepare
+
+    def spy(*a, **kw):
+        calls.append(1)
+        return original(*a, **kw)
+
+    monkeypatch.setattr(split_mod, "_split_prepare", spy)
+    actual = joint_mod.qkv_indexer_norm_rope(*args, **kwargs)
+    assert calls, "Verified TP4 contracts must enter the SM80 split path"
+    assert actual[0].dtype == (torch.float16 if half else torch.float8_e4m3fn)
+
+    def check(outputs):
+        for got, want in zip(outputs, expected, strict=True):
+            assert torch.equal(got.cpu().contiguous().view(torch.uint8), want)
+        for got, want in zip(main[5:7], expected_cache, strict=True):
+            assert torch.equal(got.cpu().view(torch.uint8), want)
+        if state is not None:
+            for got, want in zip(
+                (state.cache.mean, state.ring.rows), expected_csa, strict=True
+            ):
+                assert torch.equal(got.cpu().view(torch.uint8), want)
+
+    check(actual)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = joint_mod.qkv_indexer_norm_rope(*args, **kwargs)
+    for x in out:
+        if x.dtype == torch.float8_e4m3fn:
+            x.view(torch.uint8).fill_(127)
+        else:
+            x.fill_(float("nan"))
+    for x in main[5:7]:
+        x.view(-1, 1, 192)[:tokens].fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    check(out)

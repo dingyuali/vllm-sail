@@ -202,11 +202,54 @@ def _reduce_router_kernel(
     if HAS_PADDING:
         is_pad = tl.load(padding_ptr + row)
         indices = tl.where(is_pad, -1, indices)
-        weights = tl.where(is_pad, 0.0, weights)
+        # Standalone Top8 preserves native weights; only MegaMoE clears them.
+        if source_rows_ptr is None:
+            weights = tl.where(is_pad, 0.0, weights)
     if IDX64:
         indices = indices.to(tl.int64)
     tl.store(weights_ptr + row * 8 + ks, weights)
     tl.store(indices_ptr + row * 8 + ks, indices)
+
+
+@triton.jit
+def _independent_topk_sm80_kernel(
+    logits_ptr,
+    bias_ptr,
+    weights_ptr,
+    indices_ptr,
+    source_rows_ptr,
+    padding_ptr,
+    RENORMALIZE: tl.constexpr,
+    SCALING: tl.constexpr,
+    IDX64: tl.constexpr,
+    HAS_PADDING: tl.constexpr,
+):
+    """Match the native 352-expert TopK weights and padding contract on 810E."""
+    row = tl.program_id(0)
+    experts = tl.arange(0, 512)
+    logits = tl.load(logits_ptr + row * 352 + experts, experts < 352, other=0.0)
+    probs = tl.where(logits == logits, tl.sigmoid(logits), 0.0)
+    bias = tl.load(bias_ptr + experts, experts < 352, other=0.0)
+    scores = tl.where(experts < 352, probs + bias, -float("inf"))
+    ks = tl.arange(0, 8)
+    indices = tl.zeros((8,), tl.int32)
+    for k in tl.static_range(8):
+        _, index = tl.max(scores, axis=0, return_indices=True)
+        indices = tl.where(ks == k, index, indices)
+        scores = tl.where(experts == index, -float("inf"), scores)
+    weights = tl.gather(probs, indices, 0)
+    scale = SCALING
+    if RENORMALIZE:
+        total = tl.sum(weights, axis=0)
+        scale = SCALING / tl.where(total > 0, total, 1.0)
+    weights *= scale
+    if HAS_PADDING:
+        indices = tl.where(tl.load(padding_ptr + row), -1, indices)
+    if IDX64:
+        indices = indices.to(tl.int64)
+    tl.store(weights_ptr + row * 8 + ks, weights)
+    tl.store(indices_ptr + row * 8 + ks, indices)
+    tl.store(source_rows_ptr + row * 8 + ks, ks * tl.num_programs(0) + row)
 
 
 def fused_router(

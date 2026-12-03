@@ -23,7 +23,9 @@
 // Each compilation of this file produces a warp-size specialization.
 // The namespace encodes the thread count so that two specializations can be
 // linked into the same shared library without symbol collisions.
-#if STEP4_DSA_SELECTOR_THREADS == 256
+#if defined(STEP5_DSA_SELECTOR_NAMESPACE)
+namespace STEP5_DSA_SELECTOR_NAMESPACE {
+#elif STEP4_DSA_SELECTOR_THREADS == 256
 namespace step4_dsa_w256 {
 #elif STEP4_DSA_SELECTOR_THREADS == 1024
 namespace step4_dsa_w1024 {
@@ -344,6 +346,10 @@ __device__ __forceinline__ float step4_dsa_warp_fminf(float v) {
   return v;
 }
 
+#ifdef STEP5_DSA_SELECTOR_SM80
+#include "step5_dsa_selector_sm80.cuh"
+#endif
+
 __device__ __forceinline__ void step4_dsa_stable_sort_epilogue(
     char* raw_shared, float const* score_row, int current, int topk,
     int const* region_output, int64_t* sorted_output, int work,
@@ -436,6 +442,13 @@ __device__ __forceinline__ void step4_dsa_stable_sort_epilogue(
   // Ascending bitonic sort over block_sort entries (-1 pad first, current last
   // among real values, INT_MAX padding beyond topk).
   __syncthreads();
+#ifdef STEP5_DSA_SELECTOR_SM80
+  if (block_sort == 1024) {
+    step5_sm80_sort<1024>(sh.sort_buf, thread);
+  } else if (block_sort == 2048) {
+    step5_sm80_sort<2048>(sh.sort_buf, thread);
+  } else {
+#endif
   for (int k = 2; k <= block_sort; k <<= 1) {
     for (int j = k >> 1; j > 0; j >>= 1) {
       for (int i = thread; i < block_sort; i += kThreads) {
@@ -453,6 +466,9 @@ __device__ __forceinline__ void step4_dsa_stable_sort_epilogue(
       __syncthreads();
     }
   }
+#ifdef STEP5_DSA_SELECTOR_SM80
+  }
+#endif
   for (int col = thread; col <= topk; col += kThreads) {
     sorted_output[work * (topk + 1) + col] =
         static_cast<int64_t>(sh.sort_buf[col]);
@@ -535,7 +551,12 @@ __global__ void step4_dsa_radix_selector_kernel(
   if (register_count > 0) {
 #pragma unroll
     for (int i = 0; i < kRegisterCachePerThread; ++i) {
-      int const region = thread * kRegisterCachePerThread + i;
+      int const region =
+#ifdef STEP5_DSA_SELECTOR_SM80
+          thread + i * kThreads;
+#else
+          thread * kRegisterCachePerThread + i;
+#endif
       if (region < register_count) {
         register_cache[i] = score_row[region];
       }
@@ -544,11 +565,15 @@ __global__ void step4_dsa_radix_selector_kernel(
   if (smem_count > 0) {
     // Simple scalar load path (instead of cp.async) to verify correctness
     // independent of async copy alignment / behavior.
+#ifdef STEP5_DSA_SELECTOR_SM80
+    step5_sm80_prefetch_scores(storage, score_row, smem_count, thread);
+#else
     for (int smem_region = thread; smem_region < smem_count;
          smem_region += kThreads) {
       int const global_region = kRegisterCacheRegions + smem_region;
       storage.score_buffer[smem_region] = score_row[global_region];
     }
+#endif
     __syncthreads();
   }
   float const* score_src = use_hybrid_cache ? nullptr : score_row;
@@ -572,7 +597,12 @@ __global__ void step4_dsa_radix_selector_kernel(
       // Histogram from register cache (8 elements per thread, unrolled).
 #pragma unroll
       for (int i = 0; i < kRegisterCachePerThread; ++i) {
-        int const region = thread * kRegisterCachePerThread + i;
+        int const region =
+#ifdef STEP5_DSA_SELECTOR_SM80
+            thread + i * kThreads;
+#else
+            thread * kRegisterCachePerThread + i;
+#endif
         if (region < register_count) {
           uint32_t const key = ordered_score(register_cache[i], region);
           if ((key & prefix_mask) == prefix_value) {
@@ -692,7 +722,12 @@ __global__ void step4_dsa_radix_selector_kernel(
     // Always call process_region_for_scatter to keep __any_sync convergent.
 #pragma unroll
     for (int i = 0; i < kRegisterCachePerThread; ++i) {
-      int const region = thread * kRegisterCachePerThread + i;
+      int const region =
+#ifdef STEP5_DSA_SELECTOR_SM80
+          thread + i * kThreads;
+#else
+          thread * kRegisterCachePerThread + i;
+#endif
       bool const valid = (region < register_count);
       process_region_for_scatter(region, register_cache[i], valid);
     }
@@ -738,7 +773,12 @@ __global__ void step4_dsa_radix_selector_kernel(
     // Tie-breaking from register cache (reverse order, deterministic).
     for (int i = kRegisterCachePerThread - 1; i >= 0 && emitted < local_take;
          --i) {
-      int const region = thread * kRegisterCachePerThread + i;
+      int const region =
+#ifdef STEP5_DSA_SELECTOR_SM80
+          thread + i * kThreads;
+#else
+          thread * kRegisterCachePerThread + i;
+#endif
       if (region < register_count &&
           ordered_score(register_cache[i], region) == threshold_key) {
         int const slot = storage.selected_base + higher_equal + emitted;

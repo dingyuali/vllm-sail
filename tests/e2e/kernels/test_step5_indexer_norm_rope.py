@@ -172,3 +172,79 @@ def test_v023_per_token_indexer(monkeypatch, half, tokens):
             want = want.float()
             relative_error = (got.float() - want).norm() / want.norm()
             assert relative_error < 0.02
+
+
+@pytest.mark.parametrize("tokens", [1023, 1024, 1025, 2048, 11264])
+@pytest.mark.parametrize("heads", [4, 8])
+@pytest.mark.parametrize("half", [False, True])
+@pytest.mark.parametrize("rotary", [32, 64])
+@pytest.mark.parametrize("native", [False, True])
+def test_sm80_per_token_preserves_bytes_through_public_entry(
+    monkeypatch, tokens, heads, half, rotary, native
+):
+    """Offset projections, difficult values and graphs preserve indexer bytes exactly."""
+    import torch
+    from vllm.platforms import current_platform
+
+    import vllm_sail
+
+    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+        pytest.skip("Requires Zhenwu 810E SM80 PPU")
+    monkeypatch.setenv("VLLM_STEP5_INDEXER_FP8_AS_FP16", str(int(half)))
+    vllm_sail.register_out_of_tree()
+    from vllm.models.step5.nvidia.ops.indexer_norm_rope import indexer_norm_rope
+
+    from vllm_sail.models.step5.ops import indexer_per_token_sm80 as sm80
+
+    calls = []
+    kernel = sm80._indexer_per_token_sm80
+
+    class RecordingLaunch:
+        def __getitem__(self, grid):
+            def call(*args, **kwargs):
+                calls.append((grid, kwargs["num_warps"]))
+                return kernel[grid](*args, **kwargs)
+
+            return call
+
+    monkeypatch.setattr(sm80, "_indexer_per_token_sm80", RecordingLaunch())
+    torch.manual_seed(42)
+    dtype, device = torch.bfloat16, "cuda"
+    projection = torch.randn(tokens, heads * 256 + 263, dtype=dtype, device=device)
+    q = projection[:, 1 : heads * 256 + 1]
+    k = projection[:, heads * 256 + 2 : heads * 256 + 258]
+    q[::4] *= 1e-3
+    q[1::4] *= 1000
+    q[2::4] = 0
+    k[::4] = 4 + k[::4] * 0.01
+    k[1::4] *= 1000
+    k[2::4] = 0
+    w = torch.randn(tokens, heads + 6, device=device)[:, 1 : heads + 1]
+    qw, kw, kb = (torch.randn(256, dtype=dtype, device=device) * 0.1 for _ in range(3))
+    phase = torch.randn(37, rotary // 2, device=device)
+    rope = torch.cat((phase.cos(), phase.sin()), dim=1).to(dtype)
+    positions = (torch.arange(tokens + 1, device=device) % 37)[1:]
+    args = (q, k, w, qw, kw, kb, rope, positions, 1e-6, True)
+    monkeypatch.setenv("VLLM_SAIL_STEP5_INDEXER_PER_TOKEN", "0")
+    expected = indexer_norm_rope(*args, native_rope=native)
+    monkeypatch.setenv("VLLM_SAIL_STEP5_INDEXER_PER_TOKEN", "1")
+    actual = indexer_norm_rope(*args, native_rope=native)
+    fast = tokens >= 1024 and not (heads == 8 and not half and tokens < 2048)
+    assert calls == ([((tokens,), 1)] if fast else [])
+
+    def check(values):
+        for got, want in zip(values, expected, strict=True):
+            torch.testing.assert_close(
+                got.contiguous().view(torch.uint8),
+                want.contiguous().view(torch.uint8),
+                atol=0,
+                rtol=0,
+            )
+
+    check(actual)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = indexer_norm_rope(*args, native_rope=native)
+    graph.replay()
+    torch.cuda.synchronize()
+    check(captured)

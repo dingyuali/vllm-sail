@@ -101,6 +101,49 @@ Set configuration before starting vLLM to keep workers consistent. Updating
 already-created model/cache state or captured CUDA graphs. Restart the server
 and workers when changing configuration that affects those objects.
 
+## Step5 MegaMoE INT8
+
+Zhenwu 810E (`PPU-ZW810E`, SM80) can select the Step5 INT8 W8A8 MegaMoE
+source implementation:
+
+```bash
+vllm serve /path/to/step5-int8 --tensor-parallel-size 4 \
+  --enable-expert-parallel --moe-backend deep_gemm_mega_moe
+```
+
+The checkpoint must use the `compressed-tensors` `int-quantized` format:
+expert weights use static symmetric 8-bit INT quantization with `channel` scales,
+and inputs use dynamic symmetric 8-bit INT quantization with the `token` strategy.
+The expert layer validates both the gate/up and down banks; it does not
+implicitly convert FP8 or MXFP4 weights to INT8. This configuration automatically
+selects `int8xint8`. You may explicitly set
+`VLLM_SAIL_MEGA_MOE_MMA_TYPE=int8xint8`, but this value is not valid for other
+checkpoints. The existing MXFP4 default remains `fp8xmxfp4`, and the M890 path is
+unchanged.
+
+Install a [DeepGEMM-for-sail](https://github.com/t-head/DeepGEMM-for-sail) build
+exposing `int8_int8_mega_moe`, `transform_weights_for_mega_moe`,
+`mega_moe_pre_dispatch` and `get_symm_buffer_for_mega_moe`.
+INT8 dispatch uses `group_size=0` and the kernel recipe `(1, 1, 0)`;
+`VLLM_SAIL_USE_TRITON_INT8_QUANT` does not control activation quantization inside
+MegaMoE. Actual expert dimensions require hidden ≥ 2048 and divisible by 512,
+a positive intermediate dimension divisible by 256, top-k of 1–16, and at most
+128 experts per EP rank. Step5's SiLU and `swiglustep` (clamp=7.0) are supported,
+with BF16 inputs and outputs.
+
+EP is required, and the expert count must be divisible by the number of EP ranks.
+The example above uses TP4/EP4; adjust deployment parallelism for the model's
+expert count, the limit of 128 experts per rank, and available devices. Disable
+EPLB, redundant experts, DBO and concurrent microbatches (`--ubatch-size 1`).
+INT8 does not enable UltraEP or static expert replicas. Tail layers explicitly
+ignored by the checkpoint remain BF16. Before dispatch, padded routing IDs are
+set to `-1` and weights to `0`. Weights are transformed only once after loading;
+online reloading is unsupported. Complete warmup for the first workspace
+allocation before CUDA graph capture. This source integration does not establish
+full-model or multi-device correctness or performance acceptance. Follow the
+[verification guide](verification_guide.md) for device and model validation
+before deployment.
+
 ## Step5 Prefill Attention
 
 `VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND` defaults to `flashinfer`. Selecting
@@ -114,6 +157,27 @@ runs once after all chunks have supplied their selections. Set it to `0` to
 run attention per chunk. It does not select the native backend, affect decode,
 or change FlashInfer or non-PPU execution. Unsupported native inputs still
 fall back to FlashInfer before launch.
+
+Zhenwu 810E (`PPU-ZW810E`, SM80) provides a separate experimental BF16 native
+prefill implementation, supporting the existing batch/chunk lifecycle and
+selection transfer across 4096-query chunks. It requires a rebuilt extension
+containing `step5_dsa_native_prefill_sm80`; older extensions fall back before
+launch instead of invoking the M890 kernel. Supported inputs require one KV
+group, 8/16 query heads, head dimension 192, BF16 packed K/V dimension 384,
+block size 16/32/64/128, and at most 513 selected regions including the current
+region.
+
+On SM80, `VLLM_SAIL_STEP5_DSA_PREFILL_QUERY_TILE=2` explicitly selects physical
+KV staging reuse for two queries accessing the same slots. Each query retains
+its selection order, duplicates and causal boundaries; selections are neither
+sorted nor deduplicated. `0` (default) and `1` retain Q1; `4/8` also retain Q1 on
+SM80 rather than enabling reuse across four/eight queries. The two-query path is
+experimental and is not guaranteed to outperform Q1.
+FP8 native prefill remains M890-only; SM89 tuning and the default `flashinfer`
+backend are unchanged. `VLLM_SAIL_STEP5_DSA_SCORES` selects the scorer independently
+and does not select the attention backend. Validation of these kernels and the
+real attention entry point does not establish model, serving or multi-device
+performance acceptance.
 
 ## Step5 joint preparation
 
@@ -179,6 +243,22 @@ prepare kernel, with the CSA ring/summary update fused in the indexer kernel. La
 batches and FP8 KV cache paths keep their existing dispatch. Use separate compilation
 cache directories when comparing the setting on and off.
 
+Zhenwu 810E (PPU SM80) reuses `VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV` to select a
+separate SM80 token-tiled QK norm/RoPE/KV-write implementation for BF16 inputs,
+head dimension 192, rotary dimension 64/192, 1–11264 tokens, and local
+`(Q heads, KV heads)` of `(16, 1)`, `(16, 2)` or `(8, 2)`. Other contracts and
+switch value `0` retain the original native path.
+SM80 decode split preparation selects a separate static-fragment main kernel
+and slot-first indexer only for 1–128 tokens, 4 indexer heads, indexer rotary
+dimension 32, local main attention `(Q heads, KV heads, rotary)` of
+`(16, 1, 64)`, BF16 activations/RoPE, FP32 main norm weights, main epsilon `1e-5`,
+zero-centered bias `1`, non-FP8 KV caches and matching K/V cache strides.
+It supports CSA and E4M3 byte or quantized FP16 storage. Unsupported contracts
+or switch value `0` retain the joint path. The existing M890 implementation,
+launch configuration and dispatch are unchanged. Device kernel correctness and
+warm-cache microbenchmarks do not establish whole-model accuracy, cold-cache
+performance or serving throughput acceptance.
+
 ## Step5 Score
 
 `VLLM_SAIL_STEP5_DSA_SCORES` selects the **prefill** scorer:
@@ -220,6 +300,23 @@ candidate still requires SM89, FP8 queries, FP32 weights, dimension 256,
 regions > 512, at least 256 chunk queries and a full request-local group.
 Unsupported contracts fall back before launch.
 
+On Zhenwu 810E (SM80), `v2/v3` use a separate grouped scorer accepting E4M3
+bytes or E4M3-quantized FP16 query/summary storage selected by
+`VLLM_STEP5_INDEXER_FP8_AS_FP16=1`, with FP32 weights, dimension 256 and 4/8/16
+indexer heads. Query groups form only within a request, never across requests,
+and scores from different KV groups are not merged.
+`v2` prefers whole-layer compact scoring and uses chunked compact scoring when
+the budget is insufficient; `v3` always runs per group/chunk without consolidating
+whole-layer scores. `v1` retains whole-layer call consolidation and software
+scoring; `v0` retains the original call chain, but the SM80 packed Python launcher
+supports both storage formats. The SM80 grouped scorer defaults to 4 query rows
+and grid cap 8. E4M3 bytes use tile 32 (4 warps for H4/H8, 8 warps for H16);
+quantized FP16 uses tile 64 and 4 warps. Explicit offline configurations take
+precedence. Small byte-storage H16 shapes have not been shown to outperform the
+software baseline; gains from other shapes must not be generalized to this
+contract. SM80 does not use SM89's hardware FP8 resident/grouped kernel.
+The SM89 grouped admission and tuning described above remain unchanged.
+
 ```bash
 .venv/bin/python tools/step5_score_harness.py --mode layer-diagnostic-bench \
   --grouped-ab --large --layer-case 1 --layer-case 5 \
@@ -249,8 +346,8 @@ with alias `VLLM_PPU_STEP5_DSA_SCORE_DECODE`:
 | `v1` | `SCORE_DIRECT=1`, `SCORE_DIRECT_MTP=0` | Experimental query/weights-resident scorer. |
 | `v2` | `SCORE_DIRECT=1`, `SCORE_DIRECT_MTP=1` | Experimental guarded MTP scorer. |
 
-Both candidates retain the four FP32 FMA chains and addition order. Admission
-requires PPU SM89, H8, FP8 queries, uint8 summaries, FP32 weights, dimension 256
+On SM89, both candidates retain the four FP32 FMA chains and addition order.
+Admission requires PPU SM89, H8, FP8 queries, uint8 summaries, FP32 weights, dimension 256
 and the original 128-region tile. FP16 indexers and unsupported contracts fall
 back before launch. Decode mode does not change prefill, selector, attention,
 output allocation or metadata, and is independent of prefill's score budget.
@@ -271,6 +368,19 @@ summary regions. Input 128K plus output 4K spans decode lengths 131072–135168;
 query_len=4 is one MTP step, not the total output length. Synthetic device UTs
 cover 48 requests in this window, but do not establish full-model accuracy or
 HTTP throughput. Fixed FP32 oracle failures remain acceptance failures.
+
+Zhenwu 810E (PPU SM80) uses a separate direct scorer under the same `v1` mode:
+H8/D256, FP32 weights, E4M3 byte or quantized FP16 storage, 1–128 tokens,
+1–3 row groups, query_len 1–4, and summary capacity 1–131072. Actual shapes,
+strides, devices and metadata must match the original call contract.
+It uses `workers=16`, `num_warps=4` and internal 64-region staging.
+Quantized FP16 storage uses `num_stages=1`; E4M3 byte storage uses `num_stages=2`.
+It retains the four FP32 FMA chains, left-associative addition and the original
+write boundary rounded up to 128 regions; unspecified tails are not written.
+Unsupported contracts, `v0` and SM80's `v2` fall back to the original direct
+implementation. SM89 resident/MTP implementations and tuning are unchanged,
+and the default remains `v0`. Synthetic device-operator acceptance does not
+establish model accuracy or serving throughput.
 
 ```bash
 export VLLM_SAIL_STEP5_DSA_SCORES=v3       # chunked prefill with grouped H4
@@ -353,6 +463,32 @@ export VLLM_SAIL_STEP5_DSA_SCORES=v0
 export VLLM_SAIL_STEP5_DSA_SCORE_DECODE=v0
 ```
 
+
+## Step5 Native DSA Selector
+
+`VLLM_SAIL_STEP5_DSA_SELECTOR_PPU=1` continues to select native `selector_v2`;
+the default remains `0`, independently of the external `deep_select` library.
+Zhenwu 810E (PPU SM80) uses a separate SM80 implementation for non-packed FP32
+scores with width 4096–16384 and TopK 512–1024: contiguous lane accesses,
+four-way score prefetching and warp-local register compare-and-swap operations.
+Other devices, smaller TopK values, packed page mappings and longer score rows
+retain the original launcher. Zhenwu M890 (PPU SM89) kernels and thread-selection
+rules are unchanged; no environment variable is added.
+
+`VLLM_SAIL_STEP5_DSA_SELECTOR_FUSED_SORT` still defaults to `1`. SM80 native
+fused sort automatically selects 256 threads for width at most 8192 and at least
+192 total rows. Other native calls retain the original threshold of at least
+1000 rows for selecting 256 threads; explicit `threads=256/1024` takes precedence.
+Prefill with 3072–4096 rows, TopK 512 and width at most 8192 still uses the existing
+Triton stabilization specialization. Switch value `0` retains separate
+stabilization. The output contract is unchanged: ascending region IDs, smallest
+IDs for cutoff ties, left-side `-1` padding and the current region last.
+
+After modifying native sources, rebuild and install the extension in a SAIL SDK /
+SAIL PyTorch environment; setting environment variables alone cannot update an
+existing `_C.so`. Synthetic kernel correctness and warm-cache microbenchmarks
+for this optimization do not establish real-model accuracy, serving throughput,
+cold-cache performance, multi-rank validation or SM89 performance acceptance.
 
 ## DeepSeek V4.1
 
@@ -683,9 +819,9 @@ Build-time settings such as `PPU_SDK`, `HGCC`, `CMAKE_HGCC_DIR` and
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `VLLM_SAIL_STEP5_FUSED_ROUTER` | `1` | Fuse split-K router reduction and TopK on supported M890 MegaMoE inputs. |
+| `VLLM_SAIL_STEP5_FUSED_ROUTER` | `1` | Fuse split-K router reduction and TopK on supported M890 MegaMoE inputs; Zhenwu 810E enables only standalone small-M sigmoid Top8, not MegaMoE/GEMM fusion. |
 | `VLLM_SAIL_STEP5_FUSED_SWA_DECODE` | `1` | Run the upstream Triton gated SWA decode kernel on M890 instead of FlashAttention plus a separate gate. Prefill and non-uniform batches still fall back per batch; the fallback gate writes in place so no extra output copy is paid. |
-| `VLLM_SAIL_STEP5_INDEXER_PER_TOKEN` | `1` | Use the per-token norm and RoPE kernel for supported large M890 indexer batches. |
+| `VLLM_SAIL_STEP5_INDEXER_PER_TOKEN` | `1` | Use per-token norm/RoPE for supported large-batch indexers. M890 retains its original path. Zhenwu 810E's standalone BF16 indexer uses the SM80 static-fragment path for 1024–11264 tokens, 4/8 heads, rotary dimension 32/64, zero-centered weight offset 1 and no CSA update, supporting E4M3 bytes or E4M3-quantized FP16 storage. The 8-head byte path retains the baseline below 2048 tokens to avoid measured small-batch regressions. Other contracts fall back. |
 | `VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP` | `1` | Overlap shared and routed experts for eligible sequence-parallel batches. |
 | `VLLM_SAIL_STEP5_DSA_SELECTOR_PPU` | `0` | Opt in to the native PPU DSA region selector. |
 | `VLLM_SAIL_STEP5_DSA_SELECTOR_FUSED_SORT` | `1` | With the native DSA selector, emit the stable ascending region selection from the fused epilogue instead of a separate Triton stabilization launch on decode-shaped rows; prefill keeps the Triton specialization. |
@@ -695,6 +831,15 @@ Build-time settings such as `PPU_SDK`, `HGCC`, `CMAKE_HGCC_DIR` and
 | `VLLM_SAIL_MEGA_MOE_ULTRA_EP` | `0` | Enable optional expert replicas for eligible MXFP4 prefill. Missing UltraEP or incompatible graph settings leave regular MegaMoE active. |
 | `VLLM_SAIL_MEGA_MOE_ULTRA_EP_MIN_TOKENS` | `256` | Minimum local tokens for UltraEP. It must exceed the largest local captured CUDA graph size when CUDA graphs are enabled. |
 | `VLLM_SAIL_MEGA_MOE_ULTRA_EP_REDUNDANT_EXPERTS` | `2` | Number of replica experts per EP rank. |
+
+Zhenwu 810E's standalone Top8 is restricted to 1–512 tokens, 352 experts and
+contiguous FP32 logits/bias. Outputs are FP32 weights, INT32/INT64 expert IDs and
+INT32 source rows; contiguous views with storage offsets are supported.
+Switch value `0`, batch-invariant mode and unsupported contracts select the
+original native implementation. Padding rows match the native 352-expert path:
+expert IDs are `-1`, weights are preserved and source rows remain unchanged.
+M890 standalone Top8 installation and tuning remain unchanged, including the
+existing behavior of installing it even when the switch is `0`.
 
 For disaggregated Step5 DSA, use a supported connector such as
 `MooncakeStoreConnector` or `NixlConnector` with CUDA buffers.

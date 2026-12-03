@@ -7,30 +7,62 @@ pytestmark = pytest.mark.ppu
 
 
 @pytest.mark.parametrize("rotary_dim", [64, 192])
+@pytest.mark.parametrize("weight_dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize(
-    "rows,heads,kv_heads", [(4, 16, 1), (64, 16, 2), (513, 8, 2), (2048, 16, 1)]
+    "rows,heads,kv_heads",
+    [
+        (1, 16, 1),
+        (4, 16, 1),
+        (33, 16, 1),
+        (64, 16, 2),
+        (129, 8, 2),
+        (513, 8, 2),
+        (2048, 16, 1),
+        (11264, 8, 2),
+    ],
 )
-def test_qknorm_rope_cache(monkeypatch, rotary_dim, rows, heads, kv_heads):
+def test_qknorm_rope_cache(
+    monkeypatch, rotary_dim, weight_dtype, rows, heads, kv_heads
+):
     import torch
     from vllm import _custom_ops
     from vllm.platforms import current_platform
 
     import vllm_sail
 
-    if not current_platform.is_ppu() or not current_platform.has_device_capability(89):
-        pytest.skip("Requires an M890 PPU")
+    sm80 = current_platform.is_device_capability(80)
+    if not current_platform.is_ppu() or not (
+        sm80 or current_platform.has_device_capability(89)
+    ):
+        pytest.skip("Requires Zhenwu 810E or M890 PPU")
     monkeypatch.setenv("VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV", "1")
     vllm_sail.register_out_of_tree()
-    from vllm_sail.models.step5.ops.qknorm_rope_cache import register_ops
+    from vllm_sail.models.step5.ops import qknorm_rope_cache as kernels
     from vllm_sail.patch.performance.step5_qknorm_rope_cache import _original
 
-    register_ops()
+    kernels.register_ops()
+    launches = []
+    kernel = kernels._qknorm_rope_cache_kernel
+
+    class RecordLaunch:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((grid, kwargs["BLOCK_T"], kwargs["num_warps"]))
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    if sm80:
+        monkeypatch.setattr(kernels, "_qknorm_rope_cache_kernel", RecordLaunch())
     torch.manual_seed(42)
     dtype, device = torch.bfloat16, "cuda"
     dim, page_size = 192, 64
     width = (heads + 2 * kv_heads) * dim
-    qkv = torch.randn(rows, width + 16, device=device, dtype=dtype)[:, :width]
-    weights = torch.randn(2, dim, device=device, dtype=torch.float32) * 0.1
+    qkv = torch.randn(rows, width + 32, device=device, dtype=dtype)[:, 8 : 8 + width]
+    qkv[0].zero_()
+    weights = (
+        torch.randn(2, dim, device=device, dtype=getattr(torch, weight_dtype)) * 0.1
+    )
     angles = torch.randn(32, rotary_dim // 2, device=device)
     rope = torch.cat((angles.cos(), angles.sin()), dim=1)
     positions = torch.arange(rows, device=device) % 32
@@ -63,6 +95,11 @@ def test_qknorm_rope_cache(monkeypatch, rotary_dim, rows, heads, kv_heads):
 
     expected = run(_original, reference_cache)
     actual = run(_custom_ops.fused_qknorm_rope_cache, cache)
+    if sm80:
+        tile, warps = kernels._sm80_launch_config(rows, rotary_dim)
+        assert launches == [
+            ((heads + 2 * kv_heads, (rows + tile - 1) // tile), tile, warps)
+        ]
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want, atol=0.008, rtol=0.008)
     torch.testing.assert_close(cache, reference_cache, atol=0.008, rtol=0.008)

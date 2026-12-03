@@ -3,14 +3,20 @@
 
 import pytest
 
-pytestmark = [pytest.mark.ppu, pytest.mark.cap89]
+pytestmark = pytest.mark.ppu
 
 
-@pytest.mark.parametrize("mode", ["mxf4xmxf4", "fp8xmxfp4", "fp8xfp8"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param("mxf4xmxf4", marks=pytest.mark.cap89),
+        pytest.param("fp8xmxfp4", marks=pytest.mark.cap89),
+        pytest.param("fp8xfp8", marks=pytest.mark.cap89),
+        pytest.param("int8xint8", marks=pytest.mark.cap80),
+    ],
+)
 @pytest.mark.parametrize("tokens", [0, 3, 17])
-def test_step5_swiglu_step_kernel_and_padding(
-    monkeypatch, tmp_path, mode, tokens
-):
+def test_step5_swiglu_step_kernel_and_padding(monkeypatch, tmp_path, mode, tokens):
     """Expert weights, Step activation and routing weights keep kernel semantics."""
     from types import SimpleNamespace
 
@@ -25,15 +31,19 @@ def test_step5_swiglu_step_kernel_and_padding(
     from vllm_sail.models.step5 import mega_moe
 
     quant_config = Mxfp4Config()
-    if mode == "fp8xfp8":
+    if mode in ("fp8xfp8", "int8xint8"):
         from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
             CompressedTensorsConfig,
         )
 
-        common = {"num_bits": 8, "type": "float", "symmetric": True}
+        common = {
+            "num_bits": 8,
+            "type": "int" if mode == "int8xint8" else "float",
+            "symmetric": True,
+        }
         quant_config = CompressedTensorsConfig.from_config(
             {
-                "format": "float-quantized",
+                "format": "int-quantized" if mode == "int8xint8" else "float-quantized",
                 "config_groups": {
                     "experts": {
                         "targets": ["Linear"],
@@ -73,7 +83,7 @@ def test_step5_swiglu_step_kernel_and_padding(
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     try:
-        e, h, i = 2, 2048, 128
+        e, h, i = 2, 2048, 256 if mode == "int8xint8" else 128
         with torch.device("cuda"):
             layer = mega_moe.PPUStep5MegaMoEExperts(
                 config,
@@ -94,11 +104,18 @@ def test_step5_swiglu_step_kernel_and_padding(
                 width = h if name.startswith("w13") else i
                 rows = 2 * i if name.startswith("w13") else h
                 scale = name.endswith("scale")
-                if mode == "fp8xfp8":
+                if mode in ("fp8xfp8", "int8xint8"):
+                    down_scale = 1 / i if mode == "int8xint8" else 1 / 128
                     raw = (
-                        torch.full((e, rows), 1 / 128, dtype=torch.float32)
+                        torch.full(
+                            (e, rows),
+                            1 / 128 if name.startswith("w13") else down_scale,
+                            dtype=torch.float32,
+                        )
                         if scale
-                        else torch.ones(e, rows, width).to(torch.float8_e4m3fn)
+                        else torch.ones(e, rows, width).to(
+                            torch.int8 if mode == "int8xint8" else torch.float8_e4m3fn
+                        )
                     )
                 else:
                     raw = torch.full(
@@ -110,8 +127,24 @@ def test_step5_swiglu_step_kernel_and_padding(
         monkeypatch.setattr(
             layer, "_synchronize_first_launch", lambda: dist.barrier(group=group)
         )
+        if mode == "int8xint8":
+            from vllm_sail.utils.deep_gemm_mega import mega_moe_api
+
+            api = mega_moe_api(mode)
+            expected_banks = api.transform_weights_for_mega_moe(
+                layer.l1_weights, layer.l2_weights
+            )
         layer.prepare_weights()
         assert layer.mma_type == mode
+        if mode == "int8xint8":
+            for bank, expected_bank in zip(
+                layer._transformed_weights, expected_banks, strict=True
+            ):
+                for tensor, expected_tensor in zip(bank, expected_bank, strict=True):
+                    torch.testing.assert_close(tensor, expected_tensor, rtol=0, atol=0)
+            prepared = layer._transformed_weights
+            layer.prepare_weights()
+            assert layer._transformed_weights is prepared
         if mode == "fp8xmxfp4":
             assert all(len(bank) == 3 for bank in layer._transformed_weights)
         output = layer(hidden, weights, ids, padding)
@@ -124,6 +157,22 @@ def test_step5_swiglu_step_kernel_and_padding(
         second = layer(hidden, weights * 0.5, ids, padding)
         torch.cuda.synchronize()
         torch.testing.assert_close(second, output * 0.5, rtol=0.02, atol=0.02)
+        if mode == "int8xint8":
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                layer(hidden, weights, ids, padding)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                replay_output = layer(hidden, weights, ids, padding)
+            for factor in (0.5, 1.0):
+                weights.fill_(0.25 * factor)
+                graph.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(
+                    replay_output, expected * factor, rtol=0.06, atol=0.02
+                )
     finally:
         torch.cuda.synchronize()
         cache = mega_moe.PPUStep5MegaMoEExperts._symm_buffers
@@ -134,6 +183,7 @@ def test_step5_swiglu_step_kernel_and_padding(
         dist.destroy_process_group()
 
 
+@pytest.mark.cap89
 @pytest.mark.parametrize("sequence_parallel", [False, True])
 @pytest.mark.parametrize("raises", [False, True])
 def test_step5_bf16_runner_accepts_local_padding(
@@ -194,6 +244,7 @@ def test_step5_bf16_runner_accepts_local_padding(
     assert calls == (expected if sequence_parallel else [])
 
 
+@pytest.mark.cap89
 @pytest.mark.parametrize("tp_size", [2, 4])
 @pytest.mark.parametrize("counts", [(1, 1), (2, 2), (6, 6), (1, 6), (0, 3), (4, 8)])
 @pytest.mark.parametrize("dp_rank", [0, 1])
@@ -273,6 +324,7 @@ def test_step5_bf16_runner_aligns_dp_dispatch_sizes(
         assert metadata.num_tokens_across_dp_cpu.tolist() == list(counts)
 
 
+@pytest.mark.cap89
 def test_mega_moe_checkpoint_loader_matches_library_transform(monkeypatch):
     from types import SimpleNamespace
 
@@ -342,6 +394,7 @@ def test_mega_moe_checkpoint_loader_matches_library_transform(monkeypatch):
                 )
 
 
+@pytest.mark.cap89
 def test_mega_moe_main_loader_and_eplb_views(monkeypatch):
     from types import SimpleNamespace
 
@@ -426,6 +479,7 @@ def test_mega_moe_main_loader_and_eplb_views(monkeypatch):
     assert not layer.w13_weight_scale.contiguous().view(torch.uint8).any()
 
 
+@pytest.mark.cap89
 @pytest.mark.parametrize("tokens", [0, 3])
 def test_mega_moe_main_forward_contract(monkeypatch, tokens):
     from types import SimpleNamespace
@@ -485,8 +539,9 @@ def test_mega_moe_main_forward_contract(monkeypatch, tokens):
         buf_topk_idx,
         buf_topk_weights,
         num_tokens,
+        *,
+        mma_type,
         group_size=32,
-        mma_type="mxf4xmxf4",
     ):
         assert x is hidden
         assert buf_x is buffer.x
@@ -494,7 +549,7 @@ def test_mega_moe_main_forward_contract(monkeypatch, tokens):
         assert buf_topk_idx is buffer.topk_idx
         assert buf_topk_weights is buffer.topk_weights
         assert num_tokens == tokens
-        assert group_size == 32 and mma_type == "mxf4xmxf4"
+        assert group_size == 32 and mma_type == "fp4xfp4"
         assert selected_ids.dtype == torch.int32 and selected_ids.is_contiguous()
         assert selected_weights.dtype == torch.float32
         if tokens:
@@ -534,6 +589,7 @@ def test_mega_moe_main_forward_contract(monkeypatch, tokens):
     assert (output == 2).all()
 
 
+@pytest.mark.cap89
 @pytest.mark.parametrize("tokens", [0, 16])
 @pytest.mark.parametrize("mode", ["mxf4xmxf4", "fp8xmxfp4", "bf16xmxfp4"])
 def test_mega_moe_single_rank_kernel_smoke(monkeypatch, tmp_path, tokens, mode):

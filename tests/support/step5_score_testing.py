@@ -1621,8 +1621,12 @@ def check_layer_scores(data, actual, baseline, oracle_count=26):
     ):
         raise AssertionError("outer forward TopK sets differ")
     torch.testing.assert_close(actual.output, baseline.output, atol=0.025, rtol=0.025)
-    torch.testing.assert_close(actual.mean, baseline.mean, atol=0, rtol=0)
-    torch.testing.assert_close(actual.ring, baseline.ring, atol=0, rtol=0)
+    torch.testing.assert_close(
+        actual.mean.view(torch.uint8), baseline.mean.view(torch.uint8), atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        actual.ring.view(torch.uint8), baseline.ring.view(torch.uint8), atol=0, rtol=0
+    )
     runtime = data.metadata.step5_runtime
     oracle_data = SimpleNamespace(
         torch=torch,
@@ -2157,7 +2161,9 @@ def oracle_rows(data, group, row_ids):
     for index, row in enumerate(row_ids):
         owner = data.host_owners[row]
         key = torch.zeros((regions, 256))
-        for region in range(regions):
+        for region in range(
+            min(regions, len(data.host_table[owner]) * spec["regions_per_block"])
+        ):
             physical = data.host_table[owner][region // spec["regions_per_block"]]
             if 0 <= physical < mean.shape[0]:
                 key[region] = mean[physical, region % spec["regions_per_block"]]

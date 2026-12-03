@@ -260,13 +260,27 @@ class PPUPlatform(NvmlCudaPlatform):
                 "Static Step5 experts require PPU compute capability >= 8.9"
             )
 
-        if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe":
+        # Step5 MTP is dense but inherits the target's backend for sequence parallelism.
+        if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe" and (
+            getattr(vllm_config.model_config.hf_text_config, "model_type", None)
+            != "step5_mtp"
+        ):
             from vllm_sail import envs as sail_envs
-            from vllm_sail.utils.deep_gemm_mega import check_mega_moe_supported
+            from vllm_sail.utils.deep_gemm_mega import (
+                check_mega_moe_supported,
+                step5_uses_int8_w8a8,
+            )
 
             config = vllm_config.model_config.hf_text_config
-            mma_type = sail_envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE
-            if getattr(config, "expert_dtype", "fp4") != "fp4":
+            is_int8 = step5_uses_int8_w8a8(vllm_config)
+            mma_type = "int8xint8" if is_int8 else sail_envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE
+            if is_int8:
+                parallel = vllm_config.parallel_config
+                if parallel.enable_eplb or parallel.eplb_config.num_redundant_experts:
+                    raise ValueError("Step5 INT8 MegaMoE does not support EPLB")
+            elif mma_type == "int8xint8":
+                raise ValueError("int8xint8 requires a Step5 INT8 W8A8 checkpoint")
+            elif getattr(config, "expert_dtype", "fp4") != "fp4":
                 raise ValueError(
                     "SAIL MegaMoE requires MXFP4 experts (expert_dtype=fp4)."
                 )

@@ -15,9 +15,63 @@ class MegaMoEFormat(NamedTuple):
     min_hidden: int
     hidden_multiple: int
     intermediate_multiple: int
+    weight_dtype: str = "uint8"
+    device_capability: tuple[int, int] = (8, 9)
+
+    @property
+    def is_int8(self) -> bool:
+        return self.weight_dtype == "int8"
+
+
+def is_int8_w8a8_scheme(scheme) -> bool:
+    """Require static symmetric channel weights and dynamic symmetric token inputs."""
+    if not scheme:
+        return False
+    weight, activation = scheme.get("weights"), scheme.get("input_activations")
+    if weight is None or activation is None:
+        return False
+
+    def field(args, name):
+        return args.get(name) if isinstance(args, dict) else getattr(args, name, None)
+
+    return (
+        field(weight, "type") == field(activation, "type") == "int"
+        and field(weight, "num_bits") == field(activation, "num_bits") == 8
+        and field(weight, "symmetric") is True
+        and field(activation, "symmetric") is True
+        and field(weight, "dynamic") is False
+        and field(activation, "dynamic") is True
+        and field(weight, "strategy") == "channel"
+        and field(activation, "strategy") == "token"
+    )
+
+
+def step5_uses_int8_w8a8(vllm_config) -> bool:
+    """Identify Step5 W8A8 for the early gate; each expert validates its own scheme."""
+    hf = vllm_config.model_config.hf_text_config
+    if getattr(hf, "model_type", None) != "step5":
+        return False
+    quant = getattr(vllm_config, "quant_config", None)
+    if (
+        quant is None
+        or quant.get_name() != "compressed-tensors"
+        or quant.quant_format != "int-quantized"
+    ):
+        return False
+    return any(is_int8_w8a8_scheme(s) for s in quant.target_scheme_map.values())
 
 
 MEGA_MOE_FORMATS = {
+    "int8xint8": MegaMoEFormat(
+        "int8_int8_mega_moe",
+        "transform_weights_for_mega_moe",
+        ("swiglu", "swiglu_step", "situ", "swiglu_oai"),
+        2048,
+        512,
+        256,
+        weight_dtype="int8",
+        device_capability=(8, 0),
+    ),
     "fp8xfp8": MegaMoEFormat(
         "fp8_fp8_mega_moe",
         "transform_weights_for_fp8_mega_moe",
@@ -48,6 +102,29 @@ MEGA_MOE_FORMATS = {
 }
 
 
+DEEP_GEMM_MMA_TYPES = {
+    "int8xint8": "int8xint8",
+    "fp8xfp8": "fp8xfp8",
+    "mxf4xmxf4": "fp4xfp4",
+    "fp8xmxfp4": "fp8xfp4",
+    "bf16xmxfp4": "bf16xfp4",
+}
+
+
+class _Int8MegaMoEAPI:
+    """Keep token-wise INT8 dispatch separate from the MXFP4 group-size default."""
+
+    def __init__(self, module):
+        self._module = module
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+    def mega_moe_pre_dispatch(self, *args, **kwargs):
+        kwargs.setdefault("group_size", 0)
+        return self._module.mega_moe_pre_dispatch(*args, **kwargs)
+
+
 @functools.cache
 def mega_moe_api(mma_type: str):
     """Resolve only the DeepGEMM API required by the selected mode."""
@@ -66,7 +143,7 @@ def mega_moe_api(mma_type: str):
         raise RuntimeError(
             f"PPU MegaMoE API is missing for {mma_type}: {', '.join(missing)}"
         )
-    return module
+    return _Int8MegaMoEAPI(module) if fmt.is_int8 else module
 
 
 def check_mega_moe_supported(
@@ -76,13 +153,20 @@ def check_mega_moe_supported(
 
     from vllm_sail.utils.deep_gemm import is_deep_gemm_supported
 
-    if not (
-        current_platform.is_ppu()
-        and current_platform.has_device_capability(89, device_id=device.index or 0)
-        and is_deep_gemm_supported()
-    ):
-        raise NotImplementedError("SAIL MegaMoE requires Zhenwu M890 and DeepGEMM.")
     fmt = MEGA_MOE_FORMATS[mma_type]
+    device_id = device.index or 0
+    if fmt.is_int8:
+        capability = current_platform.get_device_capability(device_id=device_id)
+        current = None if capability is None else (capability.major, capability.minor)
+        supported = current == fmt.device_capability
+        required_device = "Zhenwu 810E (SM80)"
+    else:
+        supported = current_platform.has_device_capability(89, device_id=device_id)
+        required_device = "Zhenwu M890"
+    if not (current_platform.is_ppu() and supported and is_deep_gemm_supported()):
+        raise NotImplementedError(
+            f"SAIL MegaMoE requires {required_device} and DeepGEMM ({mma_type})."
+        )
     if intermediate_size is not None and (
         hidden_size < fmt.min_hidden
         or hidden_size % fmt.hidden_multiple

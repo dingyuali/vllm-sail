@@ -33,7 +33,9 @@ _NAME = "paged_mqa_logits_sm90"
 _REASON = (
     "Step5's indexer scorer launches one block per (row, region tile), which "
     "reloads the row's query tile and gate once per tile -- 258 times on the "
-    "production shape. The plugin keeps blocks resident per row instead "
+    "production shape. SM80's packed launcher also needs software E4M3 and "
+    "FP16 storage dispatch before upstream's FP8-only dtype assertion. "
+    "The plugin keeps blocks resident per row instead "
     "(3.188 -> 2.070 ms on ZW-M890P). Opt-in via VLLM_SAIL_STEP5_DSA_SCORES=v1/v2/v3."
 )
 _AFFECTED = ">=0.33.0,<0.34.0"
@@ -149,6 +151,16 @@ def _wrap_decode_scores(module, original):
     return decode_summary_scores
 
 
+# PPU MODIFICATION: begin — SM80 packed-storage compatibility entry.
+def _paged_baseline(original, *args, **kwargs):
+    if current_platform.is_ppu() and current_platform.is_device_capability(80):
+        from vllm_sail.models.step5.ops.soft_fp8 import paged_mqa_logits_sm90
+
+        return paged_mqa_logits_sm90(*args, **kwargs)
+    return original(*args, **kwargs)
+# PPU MODIFICATION: end
+
+
 def install() -> None:
     global _installed
     if _installed:
@@ -168,14 +180,15 @@ def install() -> None:
     @functools.wraps(original)
     def paged_mqa_logits_sm90(*args, **kwargs):
         # Read the switch per call to keep envs lazy; non-PPU stays upstream.
-        # The resident kernel needs hardware E4M3; PPU 1.0 keeps upstream's
-        # launcher, which reaches the software-E4M3 scorer.
+        # The SM80 packed launcher accepts E4M3 bytes and quantized FP16 storage.
         if not (
             current_platform.is_ppu()
             and envs.VLLM_SAIL_STEP5_DSA_SCORES in ("v1", "v2", "v3")
             and current_platform.has_device_capability(89)
         ):
-            return original(*args, **kwargs)
+            # PPU MODIFICATION: begin — SM80 software-scorer storage routing.
+            return _paged_baseline(original, *args, **kwargs)
+            # PPU MODIFICATION: end
         nonlocal optimized
         if optimized is None:
             # Deferred to first use so installing the patch never pulls in the
