@@ -162,7 +162,7 @@ def step5_dsa_native_decode(
     )
     if reason is not None:
         raise ValueError("native decode unsupported: " + reason)
-    op = dsa_native.compiled_op("decode")
+    op = dsa_native.compiled_op(dsa_native.decode_op_kind(query.device))
     if op is None:
         raise RuntimeError("native decode precompiled op is unavailable")
     op(

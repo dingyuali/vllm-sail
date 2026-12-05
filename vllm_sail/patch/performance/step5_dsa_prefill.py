@@ -25,7 +25,7 @@ _REASON = (
     "Step5 prefill reads the selected paged KV directly in the plugin, avoiding "
     "full BF16 staging. "
     "VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND=native explicitly enables the 20261110 890P BF16 "
-    "prefill/decode and the independent SM80 BF16 prefill; the PREFILL_PPU bool "
+    "prefill/decode and the independent SM80 BF16 prefill/decode; the PREFILL_PPU bool "
     "can also select the backend, and the "
     "default stays flashinfer. "
     "Unsupported native inputs restore the original FlashInfer runtime before "

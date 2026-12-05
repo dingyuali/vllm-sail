@@ -158,21 +158,25 @@ run attention per chunk. It does not select the native backend, affect decode,
 or change FlashInfer or non-PPU execution. Unsupported native inputs still
 fall back to FlashInfer before launch.
 
-Zhenwu 810E (`PPU-ZW810E`, SM80) provides a separate experimental BF16 native
-prefill implementation, supporting the existing batch/chunk lifecycle and
-selection transfer across 4096-query chunks. It requires a rebuilt extension
-containing `step5_dsa_native_prefill_sm80`; older extensions fall back before
-launch instead of invoking the M890 kernel. Supported inputs require one KV
-group, 8/16 query heads, head dimension 192, BF16 packed K/V dimension 384,
-block size 16/32/64/128, and at most 513 selected regions including the current
-region.
+Zhenwu 810E (`PPU-ZW810E`, SM80) provides a separate BF16 native prefill and
+decode implementation. Prefill supports the existing batch/chunk lifecycle and
+selection transfer across 4096-query chunks; decode reads the selected paged
+KV directly instead of the Triton split decode. Both require a rebuilt
+extension containing the `step5_dsa_attention_sm80` and `step5_dsa_regions_sm80`
+launchers; older extensions fall back before launch instead of invoking the
+M890 kernels. Supported inputs require BF16 cache, one KV group for prefill,
+8/16 query heads, head dimension 192, BF16 packed K/V dimension 384, block
+size 16/32/64/128, and at most 513 selected regions including the current
+region. Decode applies the headwise gate and clears inactive rows when
+`clear_inactive` or a gate is given, as the Triton path does.
 
-On SM80, `VLLM_SAIL_STEP5_DSA_PREFILL_QUERY_TILE=2` explicitly selects physical
-KV staging reuse for two queries accessing the same slots. Each query retains
-its selection order, duplicates and causal boundaries; selections are neither
-sorted nor deduplicated. `0` (default) and `1` retain Q1; `4/8` also retain Q1 on
-SM80 rather than enabling reuse across four/eight queries. The two-query path is
-experimental and is not guaranteed to outperform Q1.
+On SM80, `VLLM_SAIL_STEP5_DSA_PREFILL_QUERY_TILE` is the query tile handed to
+the native prefill launcher: `0` (default) uses one-query tiles for at most 32
+rows, four-query tiles otherwise and eight-query tiles for 8 heads with at
+least 256 rows; `1`, `2`, `4` and `8` request that many queries per tile.
+Each query keeps its selection order, duplicates and causal boundaries;
+selections are neither sorted nor deduplicated. Explicit tiles are experimental
+and are not guaranteed to outperform the automatic choice.
 FP8 native prefill remains M890-only; SM89 tuning and the default `flashinfer`
 backend are unchanged. `VLLM_SAIL_STEP5_DSA_SCORES` selects the scorer independently
 and does not select the attention backend. Validation of these kernels and the

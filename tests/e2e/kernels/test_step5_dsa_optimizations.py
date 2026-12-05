@@ -401,7 +401,7 @@ def _sm80_prefill_pair_case(heads, pattern, *, rows=17, width=513, block=64):
 
     import torch
 
-    from vllm_sail.models.step5.ops.dsa_native import compiled_op
+    from vllm_sail.models.step5.ops.dsa_native import compiled_op, request_tiles
 
     torch.manual_seed(3016)
     q = torch.randn((rows + 1, heads, 192), device="cuda", dtype=torch.bfloat16)[1:]
@@ -435,7 +435,11 @@ def _sm80_prefill_pair_case(heads, pattern, *, rows=17, width=513, block=64):
         selected[5::3, ::13] = torch.iinfo(torch.int64).max
         selected[6::3, ::17] = -1
     selected[:, -1] = torch.clamp(positions, min=0) // 8
-    tiles = torch.tensor([[0], [rows]], device="cuda", dtype=torch.int32)
+    # The launcher takes at most 16 rows of one request per tile, as the planner
+    # uploads them; the owners above split the rows at rows // 3.
+    tiles = torch.tensor(
+        request_tiles([0, rows // 3, rows], 0, rows), dtype=torch.int32, device="cuda"
+    )
     op = compiled_op("prefill_sm80")
     assert op is not None
 
@@ -483,9 +487,10 @@ def _check_sm80_prefill_pair_oracle(data, actual):
             continue
         live = min(width, pos // 8 + 1)
         ids = data.selected[row, width - live :].cpu().tolist()
+        # The launcher compacts a prefill selection into a set: a repeated region is read once.
         tokens = [
             int(region) * 8 + t
-            for region in ids
+            for region in sorted(set(ids))
             if 0 <= region <= pos // 8
             for t in range(min(8, pos - int(region) * 8 + 1))
         ]
@@ -505,9 +510,14 @@ def _check_sm80_prefill_pair_oracle(data, actual):
     "pattern", ["identical", "partial", "different", "duplicate", "edges"]
 )
 @pytest.mark.parametrize("width", [5, 513])
-def test_sm80_prefill_pair_reuse_preserves_selection_order_causality_and_graph(
+def test_sm80_prefill_query_tiles_preserve_selection_order_causality_and_graph(
     heads, pattern, width
 ):
+    """One- and two-query tiles keep selection order, causal edges and exact replay.
+
+    The ppu.tc01 launcher reduces each tile shape in its own order, so the two
+    tiles agree to BF16 rounding rather than bitwise; each matches the oracle.
+    """
     import torch
     from vllm.platforms import current_platform
 
@@ -515,15 +525,16 @@ def test_sm80_prefill_pair_reuse_preserves_selection_order_causality_and_graph(
         pytest.skip("Requires Zhenwu 810E (PPU SM80)")
     data = _sm80_prefill_pair_case(heads, pattern, width=width)
     expected, actual = data.call(1), data.call(2)
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(actual, expected, atol=0.001, rtol=0.01)
+    _check_sm80_prefill_pair_oracle(data, expected)
     _check_sm80_prefill_pair_oracle(data, actual)
-    torch.testing.assert_close(data.call(2), expected, atol=0, rtol=0)
+    torch.testing.assert_close(data.call(2), actual, atol=0, rtol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         replayed = data.call(2)
     graph.replay()
     torch.cuda.synchronize()
-    torch.testing.assert_close(replayed, expected, atol=0, rtol=0)
+    torch.testing.assert_close(replayed, actual, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("rows", [32, 64, 96, 128])

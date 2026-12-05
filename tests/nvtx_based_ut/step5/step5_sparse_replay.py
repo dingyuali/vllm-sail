@@ -1614,7 +1614,7 @@ def _attention(torch, case, geo, work, backend, views, args):
             )
             if reason:
                 raise Unsupported("Native decode: " + reason)
-            run = native.compiled_op("decode")
+            run = native.compiled_op(native.decode_op_kind(q.device))
             if run is None:
                 raise Unsupported("Native decode compiled op unavailable")
             call = partial(

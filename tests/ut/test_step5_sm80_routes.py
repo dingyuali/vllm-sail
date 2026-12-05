@@ -381,16 +381,16 @@ def test_sm89_indexer_retains_per_token_configuration(monkeypatch):
     "capability,name,prefill,reason",
     [
         ((8, 0), "PPU-ZW810E", True, None),
-        ((8, 0), "PPU-ZW810E", False, "non_890p"),
+        ((8, 0), "PPU-ZW810E", False, None),
         ((8, 9), "ZW-M890P", True, None),
         ((8, 9), "ZW-M890P", False, None),
         ((8, 9), "other", True, "non_890p"),
+        ((8, 9), "other", False, "non_890p"),
         ((9, 0), "other", True, "non_890p"),
+        ((9, 0), "other", False, "non_890p"),
     ],
 )
-def test_sm80_prefill_admission_does_not_enable_decode(
-    capability, name, prefill, reason
-):
+def test_sm80_and_sm89_admission_covers_both_phases(capability, name, prefill, reason):
     path = ROOT / "vllm_sail/models/step5/ops/dsa_native.py"
     namespace = {
         "torch": SimpleNamespace(
@@ -449,6 +449,32 @@ def test_sm80_fp8_prefill_setting_keeps_reference_fallback(monkeypatch):
     assert (
         candidate((512, 16, 192), "bf16", "cuda:0", 64, 513, 0.1) == "sm80_fp8_prefill"
     )
+
+
+@pytest.mark.parametrize(
+    "capability,prefill_kind,decode_kind",
+    [((8, 0), "prefill_sm80", "decode_sm80"), ((8, 9), "prefill", "decode")],
+)
+def test_decode_selects_the_device_kernel_family(capability, prefill_kind, decode_kind):
+    path = ROOT / "vllm_sail/models/step5/ops/dsa_native.py"
+    namespace = {
+        "torch": SimpleNamespace(
+            cuda=SimpleNamespace(get_device_capability=lambda _: capability)
+        )
+    }
+    assert _load(path, "prefill_op_kind", namespace)("cuda:0") == prefill_kind
+    assert _load(path, "decode_op_kind", namespace)("cuda:0") == decode_kind
+
+
+def test_sm80_missing_launchers_report_no_compiled_op(monkeypatch):
+    pytest.importorskip("torch")
+    from vllm_sail.models.step5.ops import dsa_sm80
+
+    monkeypatch.setattr(dsa_sm80, "_load", lambda: None)
+    monkeypatch.setattr(dsa_sm80, "_LIBRARY", [])
+    assert dsa_sm80.library() is None
+    assert dsa_sm80.compiled_op("prefill_sm80") is None
+    assert dsa_sm80.compiled_op("decode_sm80") is None
 
 
 def _prefill_protocol_fixture(batch, capability=(8, 0)):

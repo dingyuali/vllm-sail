@@ -176,6 +176,10 @@ set_property(SOURCE csrc/plugin/step5/step5_dsa_fp8_prefill.hg PROPERTY COMPILE_
   -mllvm -ppu-alloca-half-ldst-simplify=true
   -mllvm -ppu-force-warpage=true
   -mllvm -ppu-force-vregrr=true)
+# The Zhenwu 810E SM80 DSA attention pipeline is tuned with aggregate sinking; its
+# ppu.tc01 instructions are excluded from the ppu_15 pass inside the source.
+set_property(SOURCE csrc/plugin/step5/step5_dsa_attention_sm80.hg PROPERTY COMPILE_OPTIONS
+  -mllvm -ppu-sink-aggre=true)
 ppu_add_extension(_C
   INCLUDE_ROOT csrc/plugin
   SOURCES ${PPU_PLUGIN_EXT_SRC})

@@ -20,6 +20,11 @@ _INT_MAX = 2147483647
 
 
 def compiled_op(kind):
+    if kind in ("prefill_sm80", "decode_sm80"):
+        # Zhenwu 810E runs the SM80 launchers linked into _C, not a torch op.
+        from .dsa_sm80 import compiled_op as sm80_op
+
+        return sm80_op(kind)
     # torch.ops._ppu_C is reached only through _custom_ops (its extension import
     # registers the namespace).
     from vllm_sail import _custom_ops
@@ -34,6 +39,7 @@ def _submit_attention(op, kind, *args):
         return op(*args)
     from vllm_sail.profiling.step5_sparse import trace_call
 
+    decode = kind.startswith("decode")
     names = (
         (
             "query",
@@ -48,7 +54,7 @@ def _submit_attention(op, kind, *args):
             "clear_inactive",
             "gate",
         )
-        if kind == "decode"
+        if decode
         else (
             "query",
             "kv_cache",
@@ -65,8 +71,9 @@ def _submit_attention(op, kind, *args):
     )
     values = dict(zip(names, args, strict=False))
     impl = "step5_dsa_native_" + kind
-    branch = "native_sm80" if kind == "prefill_sm80" else "native_20261110"
-    phase = "prefill" if kind == "prefill_sm80" else kind
+    sm80 = kind.endswith("_sm80")
+    branch = "native_sm80" if sm80 else "native_20261110"
+    phase = "prefill" if kind.startswith("prefill") else "decode"
     return trace_call(
         "attention",
         impl,
@@ -164,16 +171,24 @@ def prefill_op_kind(device):
     )
 
 
+def decode_op_kind(device):
+    return (
+        "decode_sm80"
+        if tuple(torch.cuda.get_device_capability(device)) == (8, 0)
+        else "decode"
+    )
+
+
 def device_reason(device, *, prefill=False):
+    """Admit both phases on 810E and M890P; ``prefill`` only names the caller."""
     if torch.device(device).type != "cuda":
         return "device"
     try:
-        if prefill and tuple(torch.cuda.get_device_capability(device)) == (8, 0):
+        capability = tuple(torch.cuda.get_device_capability(device))
+        # The launchers of dsa_sm80 serve prefill and decode on Zhenwu 810E.
+        if capability == (8, 0):
             return None
-        if tuple(torch.cuda.get_device_capability(device)) != (
-            8,
-            9,
-        ) or "890P" not in torch.cuda.get_device_name(device):
+        if capability != (8, 9) or "890P" not in torch.cuda.get_device_name(device):
             return "non_890p"
     except (RuntimeError, AssertionError):
         return "device_properties"
@@ -630,7 +645,14 @@ class NativePrefill:
             return "context_capacity"
         if max(self.host_positions, default=-1) >= table.shape[1] * cache.shape[2]:
             return "table_capacity"
-        group_rows = 8 if n >= 8192 and query.shape[1] == 16 else 16
+        # The SM80 launcher pairs its own 8-row tiles, so 810E keeps 16-row groups.
+        group_rows = (
+            8
+            if prefill_op_kind(query.device) != "prefill_sm80"
+            and n >= 8192
+            and query.shape[1] == 16
+            else 16
+        )
         # Check the whole group before summary/selector; only a few host tiles are
         # uploaded and query/KV are never moved.
         all_tiles, chunk_tiles = self._tile_tables(
@@ -929,14 +951,20 @@ def wrap_decode(original, backend, platform):
                 if platform.is_ppu()
                 else "non_ppu"
             )
-            op = compiled_op("decode") if reason is None else None
+            kind = decode_op_kind(query.device)
+            op = compiled_op(kind) if reason is None else None
             if reason is None and op is None:
                 reason = "missing_op"
             if reason is None:
-                record_route("decode", "native_20261110", None, "dispatch")
+                record_route(
+                    "decode",
+                    "native_sm80" if kind == "decode_sm80" else "native_20261110",
+                    None,
+                    "dispatch",
+                )
                 _submit_attention(
                     op,
-                    "decode",
+                    kind,
                     query,
                     cache,
                     regions,
