@@ -11,7 +11,7 @@ from contextvars import ContextVar
 import torch
 from vllm.platforms import current_platform
 
-from vllm_sail import envs
+from vllm_sail import _custom_ops, envs
 from vllm_sail.models.step5.ops import dsa_native as modern
 from vllm_sail.models.step5.ops import score_pipeline
 from vllm_sail.patch.utils import patch
@@ -127,6 +127,53 @@ def _record_route(metadata, requested, paged, stage, reason=None, *, layout=None
     return route
 
 
+def _can_fused_select_and_prepare(
+    query, kv_cache, scores, current, topk, block_table, positions, active, out, query_len
+):
+    import torch
+
+    if (
+        not envs.VLLM_SAIL_STEP5_DSA_SELECTOR_PPU
+        or not envs.VLLM_SAIL_STEP5_DSA_SELECTOR_FUSED_SORT
+        or backend() != "native"
+        or not current_platform.is_ppu()
+        or not current_platform.has_device_capability(89)
+        or topk != 512
+        or query_len % 2 != 0
+        or scores.ndim != 2
+        or scores.dtype != torch.float32
+        or not scores.is_contiguous()
+        or (scores.data_ptr() & 15) != 0
+        or scores.shape[1] <= 16384
+        or scores.shape[1] % 4 != 0
+        or kv_cache.ndim != 4
+        or kv_cache.dtype != torch.bfloat16
+        or kv_cache.shape[1] != 1
+        or query.ndim != 3
+        or query.shape[1] != 16
+        or query.shape[2] != 192
+        or query.dtype != torch.bfloat16
+        or out.dtype != torch.bfloat16
+        or not (32 <= query.shape[0] <= 128 and query.shape[0] % 4 == 0)
+        or current.dtype != torch.int64
+        or not current.is_contiguous()
+        or positions.dtype != torch.int64
+        or not positions.is_contiguous()
+        or active.dtype != torch.bool
+        or not active.is_contiguous()
+        or block_table.dtype != torch.int32
+        or not block_table.is_contiguous()
+        or kv_cache.stride(2) != 384
+        or kv_cache.stride(0) < 2 * kv_cache.shape[2] * 384
+    ):
+        return False
+    block_size = kv_cache.shape[2]
+    if block_size not in (16, 32, 64, 128):
+        return False
+    last = (kv_cache.shape[0] - 1) * kv_cache.stride(0) + (block_size - 1) * 384
+    return (last >> 6) <= 0xFFFFFFFF
+
+
 def _install_native_decode(adapter_module):
     target = "vllm.models.step5.nvidia.ops.sparse_decode_attention"
     try:
@@ -146,6 +193,202 @@ def _install_native_decode(adapter_module):
     for name, attr in aliases:
         patch(name, attr, reason="Explicit native tries the new precompiled BF16 decode; unsupported inputs fall back before launch.",
               affected_versions=_AFFECTED, remove_when=_REMOVE_WHEN)(replacement)
+
+    orig_select_and_run = getattr(
+        adapter_module.Step5FlashInferSparse, "select_and_run_decode_attention", None
+    )
+    if orig_select_and_run is not None:
+        @functools.wraps(orig_select_and_run)
+        def fused_select_and_run(
+            self,
+            query,
+            kv_cache,
+            scores,
+            current,
+            topk,
+            block_table,
+            positions,
+            active,
+            out,
+            scale,
+            *,
+            topk_lengths=None,
+            clear_inactive=True,
+            k_scale=None,
+            v_scale=None,
+            query_len=1,
+            gate=None,
+        ):
+            if (
+                k_scale is None
+                and v_scale is None
+                and _can_fused_select_and_prepare(
+                    query,
+                    kv_cache,
+                    scores,
+                    current,
+                    topk,
+                    block_table,
+                    positions,
+                    active,
+                    out,
+                    query_len,
+                )
+            ):
+                import torch
+                from vllm_sail import _custom_ops
+
+                op = modern.compiled_op("decode")
+                select_prep = _custom_ops.step5_dsa_decode_select_and_prepare_op()
+                if op is not None and select_prep is not None:
+                    packed = torch.empty(
+                        (query.shape[0], topk + 1),
+                        dtype=torch.int64,
+                        device=scores.device,
+                    )
+                    reason = modern.decode_reason(
+                        query,
+                        kv_cache,
+                        packed,
+                        block_table,
+                        positions,
+                        active,
+                        out,
+                        scale,
+                        query_len,
+                        gate,
+                    )
+                    if reason is None:
+                        _custom_ops.step5_dsa_decode_select_and_prepare(
+                            scores,
+                            current,
+                            kv_cache,
+                            block_table,
+                            positions,
+                            active,
+                            packed,
+                            query_len,
+                        )
+                        op(
+                            query,
+                            kv_cache,
+                            packed,
+                            block_table,
+                            positions,
+                            active,
+                            out,
+                            scale,
+                            query_len,
+                            clear_inactive or gate is not None,
+                            gate,
+                            True,
+                            True,
+                        )
+                        return
+            return orig_select_and_run(
+                self,
+                query,
+                kv_cache,
+                scores,
+                current,
+                topk,
+                block_table,
+                positions,
+                active,
+                out,
+                scale,
+                topk_lengths=topk_lengths,
+                clear_inactive=clear_inactive,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                query_len=query_len,
+                gate=gate,
+            )
+
+        patch(
+            _ADAPTER,
+            "Step5FlashInferSparse.select_and_run_decode_attention",
+            reason="Fuse decode top-k selection with prepare_decode_regions packing in one CTA before native stream_attention.",
+            affected_versions=_AFFECTED,
+            remove_when="Upstream fuses decode region selection and native decode region preparation.",
+        )(fused_select_and_run)
+
+
+def _install_native_update_verify():
+    summary_mod_name = "vllm.models.step5.nvidia.ops.summary_update"
+    try:
+        summary_module = importlib.import_module(summary_mod_name)
+    except ModuleNotFoundError:
+        return
+    original_update_verify = getattr(summary_module, "update_verify", None)
+    if original_update_verify is None:
+        return
+    if _custom_ops.step5_dsa_update_verify_op() is None:
+        return
+
+    @functools.wraps(original_update_verify)
+    def native_update_verify(
+        key, z, slots, query_start_loc, seq_lens, ring_base, mean, ring, capacity
+    ):
+        if (
+            current_platform.is_ppu()
+            and key.is_cuda
+            and key.dtype == torch.bfloat16
+            and z.dtype == torch.bfloat16
+            and ring.dtype == torch.bfloat16
+            and mean.dtype == torch.uint8
+            and key.dim() == 3
+            and z.dim() == 3
+            and key.size(2) == 256
+            and z.size(2) == 256
+            and key.stride(2) == 1
+            and z.stride(2) == 1
+            and (key.stride(0) & 7) == 0
+            and (z.stride(0) & 7) == 0
+            and (key.data_ptr() & 15) == 0
+            and (z.data_ptr() & 15) == 0
+            and (ring.data_ptr() & 15) == 0
+            and mean.dim() == 3
+            and mean.size(2) == 256
+            and mean.stride(1) == 256
+            and mean.stride(2) == 1
+            and ring.dim() == 2
+            and ring.size(1) == 512
+            and ring.is_contiguous()
+            and slots.dtype == torch.int64
+            and slots.is_contiguous()
+            and ring_base.dtype == torch.int64
+            and ring_base.is_contiguous()
+            and query_start_loc.dtype == torch.int32
+            and query_start_loc.is_contiguous()
+            and seq_lens.dtype == torch.int32
+            and seq_lens.is_contiguous()
+            and capacity > 0
+        ):
+            if seq_lens.numel() > 0:
+                _custom_ops.step5_dsa_update_verify(
+                    key,
+                    z,
+                    slots,
+                    query_start_loc,
+                    seq_lens,
+                    ring_base,
+                    mean,
+                    ring,
+                    int(capacity),
+                )
+            return
+        return original_update_verify(
+            key, z, slots, query_start_loc, seq_lens, ring_base, mean, ring, capacity
+        )
+
+    patch(
+        summary_mod_name,
+        "update_verify",
+        reason="Replace serial Triton _update_verify with 8-warp parallel native HGGC CSA summary update on PPU.",
+        affected_versions=_AFFECTED,
+        remove_when="Upstream replaces serial _update_verify with a parallel native kernel.",
+    )(native_update_verify)
 
 
 def install():
@@ -324,6 +567,7 @@ def install():
               remove_when=_REMOVE_WHEN + (" " + _PROFILE_REMOVE if forward_entry else "")
               + (" " + score_pipeline.PACKED_REMOVE_WHEN if packed_entry else ""))(replacement)
     _install_native_decode(adapter_module)
+    _install_native_update_verify()
     patch(_ATTENTION, "Step5DSAAttentionImpl._forward_decode",
           reason=_PROFILE_REASON, affected_versions=_AFFECTED,
           remove_when=_PROFILE_REMOVE)(_profile_forward(original_decode, "decode"))

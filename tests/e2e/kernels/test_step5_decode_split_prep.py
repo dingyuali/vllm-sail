@@ -118,6 +118,12 @@ def test_split_matches_joint(monkeypatch, tokens, half, csa):
     monkeypatch.setenv("VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV", "1")
     from vllm_sail.models.step5.ops import decode_split_prep as split_mod
 
+    support = split_mod._split_supported
+    monkeypatch.setattr(
+        split_mod,
+        "_split_supported",
+        lambda *args, joint=False, **kw: not joint and support(*args, **kw),
+    )
     calls = []
     original_split = split_mod._split_prepare
 

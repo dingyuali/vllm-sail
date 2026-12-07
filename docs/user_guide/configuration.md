@@ -240,12 +240,28 @@ to enabled within the contract above; set it to `0` to disable tuning.
 
 Set `VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV=1` to enable the Triton cache-write
 fusion on Step5 M890 BF16 inputs with head dimension 192 and rotary dimension
-64 or 192. The default is on. The same switch selects the split decode-verification
-preparation: at verification sizes (M <= 128, one KV group, 4/8 indexer heads) the
-separate PPU QK-norm/RoPE/KV and slot-first indexer kernels run instead of the joint
-prepare kernel, with the CSA ring/summary update fused in the indexer kernel. Larger
-batches and FP8 KV cache paths keep their existing dispatch. Use separate compilation
-cache directories when comparing the setting on and off.
+64 or 192. The default is on. It also enables joint DSA query preparation
+on M890 with one KV head, BF16 or FP32 indexer weights, and FP8 or FP16
+indexer query storage. It supports BF16 main KV, and E4M3 main KV with
+main RoPE 64 and FP32 K/V scales. Supported layouts use 16 local attention
+heads and four indexer query heads, or eight local attention heads and
+eight indexer query heads.
+
+Eligible decode and verification batches use the joint launch up to 128
+local query rows. CSA decode batches with BF16 indexer weights below 16
+local rows use the original joint launch. Eligible prefill batches start
+at 129 local query rows and extend to 16,384 rows. The eight-indexer-head
+layout assigns four Q heads to each of two indexer CTAs per token in the
+large-prefill path. The four-indexer-head layout supports main RoPE 64 or
+192 and uses the paired main kernel body for RoPE 192 from 512 rows.
+Starting at 1,024 rows,
+joint preparation also requires `VLLM_SAIL_STEP5_INDEXER_PER_TOKEN=1`.
+
+The large-prefill layout changes the order of the FP32 indexer Q
+reduction, so values at quantization boundaries can round to adjacent
+E4M3 values. Other layouts and cache dtypes retain their existing
+dispatch. Use separate compilation cache directories when comparing
+the setting on and off.
 
 Zhenwu 810E (PPU SM80) reuses `VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV` to select a
 separate SM80 token-tiled QK norm/RoPE/KV-write implementation for BF16 inputs,

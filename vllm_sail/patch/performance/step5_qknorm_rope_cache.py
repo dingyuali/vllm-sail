@@ -25,6 +25,8 @@ def _supported(
     head_dim,
     rotary_dim,
     kv_cache_dtype,
+    *,
+    allow_fp8_cache=False,
 ):
     if (
         kv_cache_dtype not in ("auto", "bfloat16")
@@ -65,8 +67,13 @@ def _supported(
         or key_cache.shape[2:] != (num_kv_heads, head_dim)
     ):
         return False
+    cache_dtype = key_cache.dtype
+    if cache_dtype != qkv.dtype and not (
+        allow_fp8_cache and cache_dtype in (torch.uint8, torch.float8_e4m3fn)
+    ):
+        return False
     return all(
-        t.dtype == qkv.dtype
+        t.dtype == cache_dtype
         and t.device == qkv.device
         and t.stride(2) >= head_dim
         and t.stride(3) == 1

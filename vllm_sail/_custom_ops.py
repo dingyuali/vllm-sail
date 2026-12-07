@@ -189,6 +189,72 @@ def step5_dsa_native_op(kind: str):
     return op
 
 
+def step5_dsa_decode_select_and_prepare_op():
+    """Return the compiled step5_dsa_decode_select_and_prepare op, or None if unavailable."""
+    op = getattr(torch.ops._ppu_C, "step5_dsa_decode_select_and_prepare", None)
+    if op is None and _ext_loaded("_C"):
+        op = getattr(torch.ops._ppu_C, "step5_dsa_decode_select_and_prepare", None)
+    return op
+
+
+def step5_dsa_decode_select_and_prepare(
+    scores,
+    current,
+    kv_cache,
+    block_table,
+    positions,
+    active,
+    packed_output,
+    query_len,
+) -> None:
+    """Fused decode top-k=512 stable selection + prepare_decode_regions packing."""
+    _ext_loaded("_C")
+    torch.ops._ppu_C.step5_dsa_decode_select_and_prepare(
+        scores,
+        current,
+        kv_cache,
+        block_table,
+        positions,
+        active,
+        packed_output,
+        query_len,
+    )
+
+
+def step5_dsa_update_verify_op():
+    """Return the compiled step5_dsa_update_verify op, or None if unavailable."""
+    op = getattr(torch.ops._ppu_C, "step5_dsa_update_verify", None)
+    if op is None and _ext_loaded("_C"):
+        op = getattr(torch.ops._ppu_C, "step5_dsa_update_verify", None)
+    return op
+
+
+def step5_dsa_update_verify(
+    key,
+    z,
+    slots,
+    query_start_loc,
+    seq_lens,
+    ring_base,
+    mean,
+    ring,
+    ring_capacity,
+) -> None:
+    """Native HGGC 8-warp parallel CSA summary update for Step-5 MTP verify."""
+    _ext_loaded("_C")
+    torch.ops._ppu_C.step5_dsa_update_verify(
+        key,
+        z,
+        slots,
+        query_start_loc,
+        seq_lens,
+        ring_base,
+        mean,
+        ring,
+        ring_capacity,
+    )
+
+
 def step5_dsa_fp8_prefill_op():
     """Return the optional compiled FP8 prefill op."""
     if _ext_loaded("_C"):

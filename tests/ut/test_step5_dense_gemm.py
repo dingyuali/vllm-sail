@@ -162,6 +162,7 @@ def test_dense_leaf_is_lazy_and_category_installs_it(constructor, modules):
         "step5_dsa_selector",
         "step5_dsa_prefill",
         "step5_fused_router",
+        "step5_joint_prepare",
         "step5_norm",
         "step5_qknorm_rope_cache",
         "step5_small_kernels",

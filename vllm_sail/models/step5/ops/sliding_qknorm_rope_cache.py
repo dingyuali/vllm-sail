@@ -32,9 +32,15 @@ def _sliding_paired(
     EPS: tl.constexpr,
     BIAS: tl.constexpr,
     TILE: tl.constexpr,
+    head=None,
+    row_group=None,
+    EXPLICIT_FMA: tl.constexpr = False,
 ):
-    head = tl.program_id(0)
-    row = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    if head is None:
+        head = tl.program_id(0)
+    if row_group is None:
+        row_group = tl.program_id(1)
+    row = row_group * TILE + tl.arange(0, TILE)
     pair = tl.arange(0, 128)
     live = (row[:, None] < rows) & (pair[None, :] < 96)
     src = QKV + row[:, None] * row_stride + head * 192 + pair[None, :]
@@ -44,7 +50,10 @@ def _sliding_paired(
         weight = QW if head < NQ else KW
         a, b = x.to(tl.float32), z.to(tl.float32)
         sums = tl.sum(a * a, axis=1) + tl.sum(b * b, axis=1)
-        rstd = tl.rsqrt(sums / 192.0 + EPS)[:, None]
+        if EXPLICIT_FMA:
+            rstd = tl.rsqrt(tl.fma(sums, 1.0 / 192.0, EPS))[:, None]
+        else:
+            rstd = tl.rsqrt(sums / 192.0 + EPS)[:, None]
         wa = tl.load(weight + pair, pair < 96, other=0).to(tl.float32) + BIAS
         wb = tl.load(weight + 96 + pair, pair < 96, other=0).to(tl.float32) + BIAS
         a = (a * rstd * wa[None, :]).to(x.dtype).to(tl.float32)
@@ -53,8 +62,12 @@ def _sliding_paired(
         rope = Rope + pos[:, None] * rope_stride + pair[None, :]
         c = tl.load(rope, live, other=0).to(tl.float32)
         s = tl.load(rope + 96, live, other=0).to(tl.float32)
-        x = (a * c - b * s).to(x.dtype)
-        z = (b * c + a * s).to(z.dtype)
+        if EXPLICIT_FMA:
+            x = tl.fma(-b, s, a * c).to(x.dtype)
+            z = tl.fma(a, s, b * c).to(z.dtype)
+        else:
+            x = (a * c - b * s).to(x.dtype)
+            z = (b * c + a * s).to(z.dtype)
         if head < NQ:
             out = Q + row[:, None] * (NQ * 192) + head * 192 + pair[None, :]
         else:

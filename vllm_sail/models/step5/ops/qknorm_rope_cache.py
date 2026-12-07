@@ -20,6 +20,7 @@ def _partial_rope(
     BLOCK_D: tl.constexpr,
     ROT_DIM: tl.constexpr,
     HALF_ROT: tl.constexpr,
+    EXPLICIT_FMA: tl.constexpr = False,
 ):
     """Apply partial NeoX RoPE using a register flip for the paired values."""
     GROUPS: tl.constexpr = BLOCK_D // ROT_DIM
@@ -48,6 +49,8 @@ def _partial_rope(
 
     rotated = (d < ROT_DIM)[None, :] & tm
     sign = tl.where(d < HALF_ROT, -1.0, 1.0)[None, :]
+    if EXPLICIT_FMA:
+        return tl.where(rotated, tl.fma(sign * partner_y, sin, y * cos), y)
     return tl.where(rotated, y * cos + sign * partner_y * sin, y)
 
 
@@ -69,6 +72,7 @@ def _neox_partial_rope_gather(
     ROT_DIM: tl.constexpr,
     HALF_ROT: tl.constexpr,
     WEIGHT_OFFSET: tl.constexpr,
+    EXPLICIT_FMA: tl.constexpr = False,
 ):
     """Reload the paired value when the rotary width does not divide the tile."""
     rot = d < ROT_DIM
@@ -101,6 +105,8 @@ def _neox_partial_rope_gather(
     sin = tl.load(cache_row + HALF_ROT + cache_j[None, :], mask=pm, other=0.0).to(
         tl.float32
     )
+    if EXPLICIT_FMA:
+        return tl.where(pm, tl.fma(sign * partner, sin, y * cos), y)
     return tl.where(pm, y * cos + sign * partner * sin, y)
 
 
@@ -126,10 +132,15 @@ def _gemma_norm_partial_rope(
     ROT_DIVIDES: tl.constexpr,
     EPS: tl.constexpr,
     WEIGHT_OFFSET: tl.constexpr,
+    EXPLICIT_FMA: tl.constexpr = False,
 ):
     """Normalize one head and round to the activation dtype before RoPE."""
     weight = tl.load(weight_ptr + d, mask=d < HEAD_DIM, other=0.0)
-    rstd = tl.rsqrt(tl.sum(x * x, axis=1) / HEAD_DIM + EPS)[:, None]
+    ss = tl.sum(x * x, axis=1)
+    if EXPLICIT_FMA:
+        rstd = tl.rsqrt(tl.fma(ss, 1.0 / HEAD_DIM, EPS))[:, None]
+    else:
+        rstd = tl.rsqrt(ss / HEAD_DIM + EPS)[:, None]
     y = x * rstd * (weight.to(tl.float32) + WEIGHT_OFFSET)[None, :]
     # Round once before rotating, the way ir.ops.rms_norm hands a bf16
     # tensor to rotary_embedding.  Skipping it would leave the whole
@@ -149,6 +160,7 @@ def _gemma_norm_partial_rope(
                 BLOCK_D,
                 ROT_DIM,
                 HALF_ROT,
+                EXPLICIT_FMA,
             )
         else:
             y = _neox_partial_rope_gather(
@@ -168,6 +180,7 @@ def _gemma_norm_partial_rope(
                 ROT_DIM,
                 HALF_ROT,
                 WEIGHT_OFFSET,
+                EXPLICIT_FMA,
             )
     return y
 
@@ -238,10 +251,15 @@ def _qknorm_rope_cache_kernel(
     BLOCK_SIZE: tl.constexpr,
     WRITE_CACHE: tl.constexpr,
     BLOCK_T: tl.constexpr,
+    slot=None,
+    pid_t=None,
+    EXPLICIT_FMA: tl.constexpr = False,
 ):
     """Assign each program one Q, K or V head and a tile of tokens."""
-    slot = tl.program_id(0)
-    pid_t = tl.program_id(1)
+    if slot is None:
+        slot = tl.program_id(0)
+    if pid_t is None:
+        pid_t = tl.program_id(1)
 
     t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
     t_mask = t < num_tokens
@@ -278,6 +296,7 @@ def _qknorm_rope_cache_kernel(
             ROT_DIVIDES,
             EPS,
             WEIGHT_OFFSET,
+            EXPLICIT_FMA,
         )
         tl.store(
             q_out_ptr + t[:, None] * Q_SIZE + col + d[None, :],
@@ -313,6 +332,7 @@ def _qknorm_rope_cache_kernel(
             ROT_DIVIDES,
             EPS,
             WEIGHT_OFFSET,
+            EXPLICIT_FMA,
         )
         out = y.to(k_out_ptr.dtype.element_ty)
         tl.store(

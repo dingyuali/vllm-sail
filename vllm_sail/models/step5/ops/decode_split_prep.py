@@ -141,6 +141,9 @@ def _split_supported(
     decode_z,
     decode_slots,
     q_dtype,
+    *,
+    joint=False,
+    prefill=False,
 ):
     from vllm_sail.patch.performance.step5_qknorm_rope_cache import (
         _supported as _main_supported,
@@ -159,8 +162,8 @@ def _split_supported(
         main_rotary,
         _main_eps,
         _main_bias,
-        _k_scale,
-        _v_scale,
+        k_scale,
+        v_scale,
     ) = main_inputs
     if not (
         envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV
@@ -170,9 +173,53 @@ def _split_supported(
     ):
         return False
     tokens = query.shape[0]
+    fp8_kv = main_kc.dtype in (torch.uint8, torch.float8_e4m3fn)
+    if fp8_kv and (
+        not joint
+        or main_rotary != 64
+        or main_kc.stride() != main_vc.stride()
+        or any(
+            scale is None
+            or scale.dtype != torch.float32
+            or scale.device != main_qkv.device
+            or scale.numel() != 1
+            for scale in (k_scale, v_scale)
+        )
+    ):
+        return False
+    if joint:
+        if query.ndim != 2 or cos_sin_cache.ndim != 2:
+            return False
+        heads = query.shape[1] // 256
+        geometry = (main_qh, heads, cos_sin_cache.shape[1])
+        if (
+            geometry not in ((16, 4, 32), (8, 8, 64))
+            or (
+                main_rotary != 64
+                and not (main_rotary == 192 and geometry == (16, 4, 32))
+            )
+            or not query.is_cuda
+            or query.device != main_qkv.device
+            or any(t.device != query.device for t in (key, weights, cos_sin_cache))
+            or key.shape != (tokens, 256)
+            or weights.shape != (tokens, heads)
+            or weights.dtype not in (torch.bfloat16, torch.float32)
+            or main_qkv.shape[0] != tokens
+        ):
+            return False
+    if prefill:
+        if not 129 <= tokens <= 16384 or decode_cache is not None:
+            return False
+        if tokens >= 1024 and not envs.VLLM_SAIL_STEP5_INDEXER_PER_TOKEN:
+            return False
+    else:
+        if not 0 < tokens <= 128:
+            return False
+        if joint and decode_cache is not None and weights.dtype == torch.bfloat16:
+            if tokens < 16:
+                return False
     if (
-        not 0 < tokens <= 128
-        or q_dtype not in (None, main_qkv.dtype)
+        q_dtype not in (None, main_qkv.dtype)
         or main_kh != 1
         or query.ndim != 2
         or query.shape[1] % 256
@@ -181,8 +228,7 @@ def _split_supported(
         or float(zero_centered) != 1.0
         or query.dtype != torch.bfloat16
         or key.dtype != query.dtype
-        or weights.dtype != torch.float32
-        or main_kc.dtype in (torch.uint8, torch.float8_e4m3fn)
+        or (not joint and weights.dtype != torch.float32)
         or query.stride(1) != 1
         or key.stride(1) != 1
         or weights.stride(1) != 1
@@ -207,6 +253,7 @@ def _split_supported(
         192,
         main_rotary,
         "auto",
+        **({"allow_fp8_cache": True} if fp8_kv else {}),
     ):
         return False
     if decode_cache is not None:
@@ -370,6 +417,44 @@ def maybe_split(
     q_dtype=None,
     q_scale=1.0,
 ):
+    if _split_supported(
+        query,
+        key,
+        weights,
+        q_weight,
+        k_weight,
+        k_bias,
+        cos_sin_cache,
+        positions,
+        zero_centered,
+        main_inputs,
+        decode_cache,
+        decode_ring,
+        decode_z,
+        decode_slots,
+        q_dtype,
+        joint=True,
+    ):
+        from vllm_sail.models.step5.ops.joint_qknorm_rope_cache import joint_prepare
+
+        return joint_prepare(
+            query,
+            key,
+            weights,
+            q_weight,
+            k_weight,
+            k_bias,
+            cos_sin_cache,
+            positions,
+            eps,
+            zero_centered,
+            native_rope,
+            main_inputs,
+            decode_cache,
+            decode_ring,
+            decode_z,
+            decode_slots,
+        )
     supported = _split_supported
     if current_platform.is_ppu() and current_platform.is_device_capability(80):
         supported = _split_supported_sm80

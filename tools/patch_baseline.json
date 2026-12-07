@@ -256,6 +256,7 @@
   "vllm.models.muse_spark.common.ops.fused_routing.fused_musespark1x_routing": "a20f18d30ee2dc67b0cbd0943c83396ad0b64643f49e56a28f0933679e872185",
   "vllm.models.muse_spark.nvidia.model.fused_musespark1x_routing": "a20f18d30ee2dc67b0cbd0943c83396ad0b64643f49e56a28f0933679e872185",
   "vllm.models.qwen4_exp.nvidia.ops.qsa._select_config": "ce493f6cc9044f703b5c292862fe6e4ff45a328b01448f4847b4987cbe6c3661",
+  "vllm.models.step5.nvidia.model.Step5Attention.forward": "d91806fecf058f5c542ecd3e6a59966854917745ed1e7093341ce28c441c8673",
   "vllm.models.step5.nvidia.model._verify_step5_dsa_kv_transfer_compatibility": "7dfcb6b0137f26a0fc3085f3df18cb42a9791c45da490eaa0dedd2acd945b752",
   "vllm.platforms.interface.Platform.is_ppu": "additive",
   "vllm.platforms.interface.Platform.is_sleep_mode_available": "bd559732376e83511388bc11a83310813a26be1d40b28c13f11ddd0e12d98085",
