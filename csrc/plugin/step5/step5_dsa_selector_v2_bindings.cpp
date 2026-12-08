@@ -22,6 +22,19 @@ DECLARE_SELECTOR(step5_dsa_sm80_w256)
 DECLARE_SELECTOR(step5_dsa_sm80_w1024)
 #undef DECLARE_SELECTOR
 
+namespace step5_dsa_decode_fused {
+void step5_dsa_decode_fused_select(torch::Tensor const&, torch::Tensor const&,
+                                   torch::Tensor const&);
+void step5_dsa_decode_select_and_prepare(
+    torch::Tensor const&, torch::Tensor const&, torch::Tensor const&,
+    torch::Tensor const&, torch::Tensor const&, torch::Tensor const&,
+    torch::Tensor&, int64_t);
+void step5_dsa_update_verify(
+    torch::Tensor const&, torch::Tensor const&, torch::Tensor const&,
+    torch::Tensor const&, torch::Tensor const&, torch::Tensor const&,
+    torch::Tensor&, torch::Tensor&, int64_t);
+}
+
 namespace {
 void step5_selector_v2_dispatch(torch::Tensor const& scores, torch::Tensor const& current,
             torch::Tensor const& table, torch::Tensor& workspace,
@@ -60,6 +73,15 @@ void step5_selector_v2_dispatch(torch::Tensor const& scores, torch::Tensor const
   // zero-sized grid.
   TORCH_CHECK(scores.size(0) > 0 && scores.size(1) > 0,
               "use the Python wrapper for empty rows");
+  if (!packed && sorted_t.numel() > 0 && scores.size(1) == 1 &&
+      scores.size(2) > 16384 && topk == 512) {
+    auto const* prop = get_device_prop();
+    if (prop->major > 8 || (prop->major == 8 && prop->minor >= 9)) {
+      step5_dsa_decode_fused::step5_dsa_decode_fused_select(scores, current,
+                                                            sorted_t);
+      return;
+    }
+  }
   if (!packed && scores.size(2) >= 4096 && scores.size(2) <= 16384 &&
       topk >= 512 && topk <= 1024) {
     auto const* prop = get_device_prop();
@@ -89,7 +111,17 @@ TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
         "Tensor(a!) workspace, Tensor(b!) regions, Tensor(c!) starts, "
         "int region_block, int page_size, int topk, bool packed, int threads=0, "
         "Tensor(d!)? sorted=None) -> ()");
+  m.def("step5_dsa_decode_select_and_prepare(Tensor scores, Tensor current, "
+        "Tensor kv_cache, Tensor block_table, Tensor positions, Tensor active, "
+        "Tensor(a!) packed_output, int query_len) -> ()");
+  m.def("step5_dsa_update_verify(Tensor key, Tensor z, Tensor slots, "
+        "Tensor query_start_loc, Tensor seq_lens, Tensor ring_base, "
+        "Tensor(a!) mean, Tensor(b!) ring, int ring_capacity) -> ()");
 }
 TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
   m.impl("step5_dsa_selector_v2", &step5_selector_v2_dispatch);
+  m.impl("step5_dsa_decode_select_and_prepare",
+         &step5_dsa_decode_fused::step5_dsa_decode_select_and_prepare);
+  m.impl("step5_dsa_update_verify",
+         &step5_dsa_decode_fused::step5_dsa_update_verify);
 }

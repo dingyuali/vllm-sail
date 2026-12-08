@@ -68,9 +68,9 @@ def install() -> None:
     @patch(
         swa_decode.__name__,
         "swa_decode_gated",
-        reason="Use a 256-token KV tile for PPU M890 Step5 MTP verification.",
+        reason="Use a 256-token KV tile for eligible PPU M890 Step5 decode batches.",
         affected_versions=">=0.33.0,<0.34.0",
-        remove_when="Upstream tunes the PPU Step5 MTP SWA shape.",
+        remove_when="Upstream tunes the PPU Step5 SWA decode shapes.",
     )
     @functools.wraps(original_swa)
     def swa_decode_gated(
@@ -88,11 +88,34 @@ def install() -> None:
         splits,
         pack=1,
     ):
-        if (
+        tokens = query.shape[0]
+        # A 256-token tile works best while the unpacked grid stays small.
+        unpacked = pack == 1 and (
+            32 <= tokens <= 44 and splits in (1, 2)
+            if query_len == 1
+            else 2 <= query_len <= 4 and 40 <= tokens <= 76 and splits == 1
+        )
+        # For larger verify batches, reuse K/V across four adjacent tokens.
+        packed = query_len == pack == 4 and 128 <= tokens <= 256 and splits in (1, 2)
+        # Two-token tiles avoid the third MMA tile for a one-token tail and
+        # keep medium batches within a single 39-SM wave.
+        paired = (
             query_len == 4
+            and 56 <= tokens <= 152
+            and ((pack == 1 and splits == 1) or packed)
+        ) or (
+            query_len == 2
+            and splits == 1
+            and (
+                (pack == 1 and 44 <= tokens <= 76)
+                or (pack == 2 and 128 <= tokens <= 156)
+            )
+        )
+        if (
+            (unpacked or packed or paired)
+            and tokens % query_len == 0
             and window == 512
-            and splits == pack == 1
-            and query.shape == (64, 16, 192)
+            and query.shape[1:] == (16, 192)
             and key_cache.shape[1:] == value_cache.shape[1:] == (64, 1, 192)
             and query.dtype
             == key_cache.dtype
@@ -109,6 +132,7 @@ def install() -> None:
         ):
             from vllm_sail.models.step5.ops.swa_decode import run_mtp_swa
 
+            kernel_pack = 2 if paired else pack
             return run_mtp_swa(
                 query,
                 key_cache,
@@ -118,6 +142,10 @@ def install() -> None:
                 gate,
                 output,
                 scale,
+                query_len,
+                pack=kernel_pack,
+                tile=128 if kernel_pack == 4 else 256,
+                warps=8 if kernel_pack > 1 else 4,
             )
         return original_swa(
             query,

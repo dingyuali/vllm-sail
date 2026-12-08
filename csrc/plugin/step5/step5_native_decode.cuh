@@ -347,7 +347,8 @@ template <int Warps, bool Direct = false> void launch(Decode p, hggcStream_t str
 }
 void run(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions, const at::Tensor& table,
     const at::Tensor& positions, const at::Tensor& active, const at::Tensor& out,
-    const std::optional<at::Tensor>& gate, int64_t query_len, bool clear_inactive, double scale, bool allow_paired) {
+    const std::optional<at::Tensor>& gate, int64_t query_len, bool clear_inactive, double scale,
+    bool allow_paired, bool preprepared = false) {
   const int rows = q.size(0), heads = q.size(1);
   if (!rows) return;
   const c10::cuda::CUDAGuard guard(q.device());
@@ -367,7 +368,7 @@ void run(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions
   p.gs = gate ? gate->stride(0) : 0; p.gh = gate ? gate->stride(1) : 0; p.clear_inactive = clear_inactive || gate.has_value(); p.scale = scale;
   const auto stream = get_current_cuda_stream(q.get_device());
   if (allow_paired && can_prepare(p, query_len)) {
-    launch_stream<RegionLayout::Prepared>(p, options, stream);
+    launch_stream<RegionLayout::Prepared>(p, options, stream, preprepared);
     step5_runtime::check(hggcGetLastError());
     return;
   }

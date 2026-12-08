@@ -220,3 +220,40 @@ def test_sm80_disabled_or_main_rejected_keeps_joint(options):
 def test_default_matches_library_contract():
     assert envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV is True
     assert envs.VLLM_PPU_STEP5_QKNORM_ROPE_CACHEKV is True
+
+
+def test_maybe_split_preserves_sm80_dispatch():
+    launcher = next(
+        node
+        for node in ast.parse(PATH.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "maybe_split"
+    )
+    calls = []
+    output = object()
+
+    def joint_gate(*args, joint=False):
+        calls.append(("joint", joint))
+        return False
+
+    def sm80_gate(*args):
+        calls.append(("sm80",))
+        return True
+
+    namespace = {
+        "_split_supported": joint_gate,
+        "_split_supported_sm80": sm80_gate,
+        "_split_prepare": lambda *args: output,
+        "current_platform": SimpleNamespace(
+            is_ppu=lambda: True,
+            is_device_capability=lambda capability: capability == 80,
+        ),
+    }
+    exec(
+        compile(ast.Module(body=[launcher], type_ignores=[]), str(PATH), "exec"),
+        namespace,
+    )
+    result = namespace["maybe_split"](
+        *([None] * 8), eps=1e-6, zero_centered=True, main_inputs=None
+    )
+    assert result is output
+    assert calls == [("joint", True), ("sm80",)]

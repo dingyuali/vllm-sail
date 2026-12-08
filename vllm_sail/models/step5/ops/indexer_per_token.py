@@ -94,11 +94,16 @@ def _dsa_indexer_qknorm_rope_kernel_per_token(
     EPS: tl.constexpr,
     Q_WEIGHT_OFFSET: tl.constexpr,
     BLOCK_T: tl.constexpr,
+    pid_t=None,
+    head_group=0,
+    HEADS_PER_CTA: tl.constexpr = 0,
 ):
     """Compute all indexer Q heads and K for each token in one CTA."""
-    pid_t = tl.program_id(0)
-    ROWS: tl.constexpr = BLOCK_T * Q_HEADS
-    QD: tl.constexpr = Q_HEADS * PROXY_DIM
+    if pid_t is None:
+        pid_t = tl.program_id(0)
+    heads_per_cta: tl.constexpr = HEADS_PER_CTA or Q_HEADS
+    ROWS: tl.constexpr = BLOCK_T * heads_per_cta
+    QD: tl.constexpr = heads_per_cta * PROXY_DIM
     inv_dim = 1.0 / PROXY_DIM
     d = tl.arange(0, BLOCK_D)
 
@@ -109,17 +114,19 @@ def _dsa_indexer_qknorm_rope_kernel_per_token(
 
     # ---- q: Q_HEADS Gemma-RMSNorm rows as one (ROWS, PROXY_DIM) tile ----
     xq = tl.load(
-        qrow + q_col_offset + tl.arange(0, QD)[None, :], mask=tm, other=0.0
+        qrow + q_col_offset + head_group * QD + tl.arange(0, QD)[None, :],
+        mask=tm,
+        other=0.0,
     ).to(tl.float32)
     xq = tl.reshape(xq, (ROWS, BLOCK_D))
     rstd = tl.rsqrt(tl.sum(xq * xq, axis=1) * inv_dim + EPS)[:, None]
     wq = tl.load(q_weight_ptr + d).to(tl.float32) + Q_WEIGHT_OFFSET
     yq = xq * rstd * wq[None, :]
 
-    # Row r of the q tile is token pid_t*BLOCK_T + r // Q_HEADS, head
-    # r % Q_HEADS. Output rows also account for Sail head padding.
+    # Row r of the q tile is token pid_t*BLOCK_T + r // heads_per_cta, head
+    # r % heads_per_cta within the group. Output rows also account for Sail head padding.
     rows = tl.arange(0, ROWS)
-    tq = pid_t * BLOCK_T + rows // Q_HEADS
+    tq = pid_t * BLOCK_T + rows // heads_per_cta
     tq_mask = tq < num_tokens
     yq = _dsa_indexer_apply_partial_rope(
         yq,
@@ -134,7 +141,7 @@ def _dsa_indexer_qknorm_rope_kernel_per_token(
         ROT_DIM,
         HALF_ROT,
     )
-    head = rows % Q_HEADS
+    head = head_group * heads_per_cta + rows % heads_per_cta
     rounded = yq.to(q_ptr.dtype.element_ty)
     tl.store(
         q_out_ptr + (tq * PAD_HEADS + head)[:, None] * PROXY_DIM + d[None, :],
@@ -142,51 +149,54 @@ def _dsa_indexer_qknorm_rope_kernel_per_token(
         mask=tq_mask[:, None],
     )
 
-    # Adapt v0.23 outputs to the Sail scorer layout.
-    heads = tl.arange(0, PAD_HEADS)
-    if Q_HEADS < PAD_HEADS:
-        tl.store(
-            q_out_ptr
-            + (t[:, None, None] * PAD_HEADS + heads[None, :, None]) * PROXY_DIM
-            + d[None, None, :],
-            0,
-            t_mask[:, None, None] & (heads[None, :, None] >= Q_HEADS),
+    if head_group == 0:
+        # Adapt v0.23 outputs to the Sail scorer layout.
+        heads = tl.arange(0, PAD_HEADS)
+        if Q_HEADS < PAD_HEADS:
+            tl.store(
+                q_out_ptr
+                + (t[:, None, None] * PAD_HEADS + heads[None, :, None]) * PROXY_DIM
+                + d[None, None, :],
+                0,
+                t_mask[:, None, None] & (heads[None, :, None] >= Q_HEADS),
+            )
+        weights = tl.load(
+            weights_ptr + t[:, None] * weights_stride + heads[None, :],
+            tm & (heads[None, :] < Q_HEADS),
+            other=0,
         )
-    weights = tl.load(
-        weights_ptr + t[:, None] * weights_stride + heads[None, :],
-        tm & (heads[None, :] < Q_HEADS),
-        other=0,
-    )
-    tl.store(
-        weights_out_ptr + t[:, None] * PAD_HEADS + heads[None, :],
-        weights.to(tl.float32) * Q_HEADS**-0.5,
-        tm,
-    )
+        tl.store(
+            weights_out_ptr + t[:, None] * PAD_HEADS + heads[None, :],
+            weights.to(tl.float32) * Q_HEADS**-0.5,
+            tm,
+        )
 
-    # ---- k: LayerNorm, one row per token ----
-    krow = k_ptr + t[:, None] * k_stride_t
-    xk = tl.load(krow + k_col_offset + d[None, :], mask=tm, other=0.0).to(tl.float32)
-    mean = tl.sum(xk, axis=1) * inv_dim
-    xkc = xk - mean[:, None]
-    rstdk = tl.rsqrt(tl.sum(xkc * xkc, axis=1) * inv_dim + EPS)[:, None]
-    wk = tl.load(k_weight_ptr + d).to(tl.float32)
-    bk = tl.load(k_bias_ptr + d).to(tl.float32)
-    yk = xkc * rstdk * wk[None, :] + bk[None, :]
-    yk = _dsa_indexer_apply_partial_rope(
-        yk,
-        t,
-        t_mask,
-        tm,
-        positions_ptr,
-        cos_sin_ptr,
-        cache_stride,
-        BLOCK_T,
-        BLOCK_D,
-        ROT_DIM,
-        HALF_ROT,
-    )
-    tl.store(
-        k_out_ptr + t[:, None] * PROXY_DIM + d[None, :],
-        yk.to(k_out_ptr.dtype.element_ty),
-        mask=tm,
-    )
+        # ---- k: LayerNorm, one row per token ----
+        krow = k_ptr + t[:, None] * k_stride_t
+        xk = tl.load(krow + k_col_offset + d[None, :], mask=tm, other=0.0).to(
+            tl.float32
+        )
+        mean = tl.sum(xk, axis=1) * inv_dim
+        xkc = xk - mean[:, None]
+        rstdk = tl.rsqrt(tl.sum(xkc * xkc, axis=1) * inv_dim + EPS)[:, None]
+        wk = tl.load(k_weight_ptr + d).to(tl.float32)
+        bk = tl.load(k_bias_ptr + d).to(tl.float32)
+        yk = xkc * rstdk * wk[None, :] + bk[None, :]
+        yk = _dsa_indexer_apply_partial_rope(
+            yk,
+            t,
+            t_mask,
+            tm,
+            positions_ptr,
+            cos_sin_ptr,
+            cache_stride,
+            BLOCK_T,
+            BLOCK_D,
+            ROT_DIM,
+            HALF_ROT,
+        )
+        tl.store(
+            k_out_ptr + t[:, None] * PROXY_DIM + d[None, :],
+            yk.to(k_out_ptr.dtype.element_ty),
+            mask=tm,
+        )

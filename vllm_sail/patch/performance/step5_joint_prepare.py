@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Select the Step5 joint preparation during prefill on PPU."""
+
+import functools
+
+import torch
+from vllm.models.step5.nvidia import model as _model
+from vllm.platforms import current_platform
+
+from vllm_sail import envs
+from vllm_sail.patch._upstream import step5_joint_prepare as _bodies
+from vllm_sail.patch.bodies import bind_body
+from vllm_sail.patch.utils import patch
+
+
+def maybe_prepare_prefill(
+    owner,
+    positions,
+    hidden_states,
+    qkv,
+    qkzg,
+    slots,
+    key_cache,
+    value_cache,
+    decode_slots,
+):
+    sparse = owner.sparse_attn
+    rows = qkv.shape[0]
+    if (
+        sparse is None
+        or not sparse.fuse_qkv_preparation
+        or decode_slots is not None
+        or not envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV
+        or not current_platform.has_device_capability(89)
+        or not 129 <= rows <= 16384
+        or (rows >= 1024 and not envs.VLLM_SAIL_STEP5_INDEXER_PER_TOKEN)
+        or key_cache.dtype not in (torch.bfloat16, torch.uint8, torch.float8_e4m3fn)
+        or owner.num_kv_heads != 1
+        or owner.num_heads not in (8, 16)
+        or not owner.use_rope
+        or owner.rotary_dim not in (64, 192)
+        or qkzg is None
+        or qkzg.stride(-1) != 1
+    ):
+        return None
+
+    if key_cache.dtype != torch.bfloat16 and owner.attn.kv_cache_dtype not in (
+        "fp8",
+        "fp8_e4m3",
+    ):
+        return None
+
+    from vllm_sail.models.step5.ops.decode_split_prep import _split_supported
+    from vllm_sail.models.step5.ops.joint_qknorm_rope_cache import joint_prepare
+
+    index_q, index_k, index_z, gate = owner.qkv_indexer_proj.split_indexer(qkzg)
+    weights, _ = owner.sparse_indexer_w(hidden_states)
+    rope = sparse.sparse_rotary_emb.cos_sin_cache
+    positions = positions.reshape(-1)
+    main = (
+        qkv,
+        owner.q_norm.weight,
+        owner.k_norm.weight,
+        owner.rotary_emb.cos_sin_cache,
+        slots,
+        key_cache,
+        value_cache,
+        owner.num_heads,
+        owner.num_kv_heads,
+        owner.rotary_dim,
+        owner.q_norm.variance_epsilon,
+        float(owner.zero_centered),
+        owner.attn._k_scale,
+        owner.attn._v_scale,
+    )
+    q_norm = owner.sparse_indexer_q_norm
+    k_norm = owner.sparse_indexer_k_norm
+    if not _split_supported(
+        index_q,
+        index_k,
+        weights,
+        q_norm.weight,
+        k_norm.weight,
+        k_norm.bias,
+        rope,
+        positions,
+        owner.zero_centered,
+        main,
+        None,
+        None,
+        None,
+        None,
+        None,
+        joint=True,
+        prefill=True,
+    ):
+        return None
+    index_q, index_k, weights, q, k, v = joint_prepare(
+        index_q,
+        index_k,
+        weights,
+        q_norm.weight,
+        k_norm.weight,
+        k_norm.bias,
+        rope,
+        positions,
+        q_norm.variance_epsilon,
+        owner.zero_centered,
+        sparse._indexer_native_rope,
+        main,
+        per_token=rows >= 1024,
+    )
+    return (q, k, v), (index_q, index_k, weights, index_z.view(-1, 1, 256), gate, False)
+
+
+_upstream_forward = _model.Step5Attention.forward
+_forward = bind_body(_bodies.Step5Attention.forward, _model)
+
+
+@patch(
+    "vllm.models.step5.nvidia.model",
+    "Step5Attention.forward",
+    reason="Use the PPU joint DSA preparation for eligible Step5 prefill batches.",
+    affected_versions=">=0.33.0,<0.34.0",
+    remove_when="Step5 exposes a platform hook for joint prefill preparation.",
+)
+@functools.wraps(_upstream_forward)
+def forward(self, positions, hidden_states):
+    if current_platform.is_ppu() and self.sparse_attn is not None:
+        return _forward(self, positions, hidden_states)
+    return _upstream_forward(self, positions, hidden_states)

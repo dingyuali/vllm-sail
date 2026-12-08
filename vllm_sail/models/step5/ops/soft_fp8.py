@@ -181,11 +181,15 @@ def _indexer_norm_rope(
     NATIVE_ROPE: tl.constexpr,
     # PPU MODIFICATION: begin — slot-first launch for the independent indexer.
     SLOT_FIRST: tl.constexpr = False,
+    token=None,
+    program_slot=None,
     # PPU MODIFICATION: end
 ):
     # PPU MODIFICATION: begin — slot-first launch for the independent indexer.
-    token = tl.program_id(1) if SLOT_FIRST else tl.program_id(0)
-    program_slot = tl.program_id(0) if SLOT_FIRST else tl.program_id(1)
+    if token is None:
+        token = tl.program_id(1) if SLOT_FIRST else tl.program_id(0)
+    if program_slot is None:
+        program_slot = tl.program_id(0) if SLOT_FIRST else tl.program_id(1)
     # PPU MODIFICATION: end
     group = program_slot // PAD_HEADS
     head = program_slot % PAD_HEADS

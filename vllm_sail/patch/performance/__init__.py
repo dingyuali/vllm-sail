@@ -23,6 +23,7 @@ from vllm_sail.patch.performance import step5_dsa_prefill  # noqa: F401
 from vllm_sail.patch.performance import step5_fused_router  # noqa: F401
 from vllm_sail.patch.performance import step5_norm  # noqa: F401
 from vllm_sail.patch.performance import step5_qknorm_rope_cache  # noqa: F401
+from vllm_sail.patch.performance import step5_joint_prepare  # noqa: F401
 from vllm_sail.patch.performance import step5_small_kernels  # noqa: F401
 from vllm_sail.patch.performance import step5_swa_decode  # noqa: F401
 

@@ -1,0 +1,683 @@
+// SPDX-License-Identifier: Apache-2.0
+// Native HGGC SWA decode kernels for Step-5 on Zhenwu M890 (PPU 1.5).
+// Uses AIU 2D bulk tensor async page copies and TC02 m16n16k16 MMA.
+
+#include <ATen/ATen.h>
+#include <torch/library.h>
+
+#include <cmath>
+#include <cstdint>
+
+#include "step5_native_device.cuh"
+#include "step5_runtime.h"
+
+namespace step5_swa_native {
+
+using step5_dsa_native::MmaAccumulator;
+using step5_dsa_native::MmaOperand;
+using step5_dsa_native::clear_fragment;
+using step5_dsa_native::head_max;
+using step5_dsa_native::head_sum;
+using step5_dsa_native::kHeadDim;
+using step5_dsa_native::kHeadMmaTiles;
+using step5_dsa_native::ldm_x4;
+using step5_dsa_native::ldm_x4_trans;
+using step5_dsa_native::mma_bf16;
+
+constexpr int kNT = 4;            // 64 tokens per page / 16 = 4 MMA N-tiles
+constexpr int kHeadDimPad = 196;  // +4 floats eliminates 4-way SMEM bank conflicts
+
+__device__ __forceinline__ void copy_page64(
+    __ppu_bfloat16* shared, const __ppu_bfloat16* global, int64_t row_bytes) {
+#if __HGGC_ARCH__ >= 150
+  const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(shared));
+  asm volatile(
+      "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.cs.padz.swzl.b16 "
+      "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n\t"
+      :
+      : "r"(addr), "l"(global), "r"(64), "r"(64), "r"(3), "r"(64), "r"(64),
+        "r"(3), "l"(row_bytes), "l"(128ll), "r"(0), "r"(0), "r"(0), "r"(0)
+      : "memory");
+#endif
+}
+
+template <int Pack>
+__device__ __forceinline__ void sync_split(int split_id) {
+#if __HGGC_ARCH__ >= 150
+  if constexpr (Pack == 1) {
+    __syncwarp();
+  } else {
+    asm volatile("bar.sync %0, %1;\n\t"
+                 :
+                 : "r"(split_id + 1), "r"(Pack * 32)
+                 : "memory");
+  }
+#endif
+}
+
+struct Args {
+  const __ppu_bfloat16* q;
+  const __ppu_bfloat16* k;
+  const __ppu_bfloat16* v;
+  const __ppu_bfloat16* gate;
+  const int32_t* table;
+  const int32_t* lengths;
+  __ppu_bfloat16* out;
+  int64_t kp, kt, vp, vt;
+  int64_t table_stride, length_stride;
+  int64_t qs, qh, gs, gh, os, oh;
+  float scale;
+  int query_len;
+  int table_width;
+  int num_pages;
+};
+
+__device__ __forceinline__ int load_phys_page(
+    const int32_t* tbl, int pg, int table_width, int num_pages) {
+  if (pg < 0 || pg >= table_width) return 0;
+  const int phys = tbl[pg];
+  return (unsigned(phys) < unsigned(num_pages)) ? phys : 0;
+}
+
+// Single-split (Split == 1) double-buffered AIU pipeline with direct register
+// epilogue (zero shared-memory reduction). Optimal for large verify batches
+// (e.g. Pack == 4, 39..64 requests/rank).
+template <int Pack>
+__global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_kernel(Args p) {
+#if __HGGC_ARCH__ >= 150
+  constexpr float kLog2e = 1.4426950408889634f;
+  const int warp = __builtin_ppu_to_uniform_b32(threadIdx.x >> 5);
+  const int first_token = blockIdx.x * Pack;
+  const int row = first_token + warp;
+  const int request = first_token / p.query_len;
+  const int lane = threadIdx.x & 31;
+  const int t0 = lane & 3, lr = lane & 7, lu = lane >> 3, head = lane >> 2;
+  const int a_col = 8 * (lu >> 1), b_col = 8 * (lu & 1);
+
+  const int seq_len = p.lengths[int64_t(request) * p.length_stride];
+  const int end_base = seq_len - (p.query_len - 1) + (first_token % p.query_len);
+  const int pos = end_base - 1 + warp;
+  const int lo = max(0, pos - 511);
+
+  const int cta_lo = max(0, (end_base - 1) - 511);
+  const int cta_hi = (end_base - 1) + (Pack - 1);
+  const int p_start = cta_lo >> 6;
+  const int p_end = (cta_hi >= 0) ? (cta_hi >> 6) : -1;
+
+  __shared__ __align__(128) __ppu_bfloat16 sk[2][3][64][64];
+  __shared__ __align__(128) __ppu_bfloat16 sv[2][3][64][64];
+
+  const int32_t* tbl = p.table + int64_t(request) * p.table_stride;
+
+  if (p_start <= p_end && warp == 0) {
+    const int phys0 = load_phys_page(tbl, p_start, p.table_width, p.num_pages);
+    copy_page64(&sk[0][0][0][0], p.k + int64_t(phys0) * p.kp, p.kt * 2);
+    asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+    copy_page64(&sv[0][0][0][0], p.v + int64_t(phys0) * p.vp, p.vt * 2);
+    asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+    if (p_start + 1 <= p_end) {
+      const int phys1 =
+          load_phys_page(tbl, p_start + 1, p.table_width, p.num_pages);
+      copy_page64(&sk[1][0][0][0], p.k + int64_t(phys1) * p.kp, p.kt * 2);
+      asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+    }
+  }
+
+  MmaOperand qfrag[kHeadMmaTiles];
+  MmaAccumulator output[kHeadMmaTiles];
+#pragma unroll
+  for (int d = 0; d < kHeadMmaTiles; ++d) {
+    clear_fragment(output[d]);
+#pragma unroll
+    for (int tau = 0; tau < 2; ++tau) {
+      const auto* src = p.q + int64_t(row) * p.qs + (head + tau * 8) * p.qh;
+      qfrag[d].x[tau] = *reinterpret_cast<const uint32_t*>(src + 16 * d + 2 * t0);
+      qfrag[d].x[tau + 2] =
+          *reinterpret_cast<const uint32_t*>(src + 16 * d + 2 * t0 + 8);
+    }
+  }
+
+  float maximum[2] = {-INFINITY, -INFINITY};
+  float denom[2] = {0.f, 0.f};
+  const float scale2 = p.scale * kLog2e;
+
+  for (int pg = p_start, step = 0; pg <= p_end; ++pg, ++step) {
+    const int cur = step & 1;
+    const int nxt = cur ^ 1;
+    const bool has_next = (pg + 1 <= p_end);
+
+    if (warp == 0) {
+      if (has_next) {
+        asm volatile("ppu.cp.async.wait_group 2;\n\t" ::: "memory");
+      } else {
+        asm volatile("ppu.cp.async.wait_group 1;\n\t" ::: "memory");
+      }
+    }
+    if constexpr (Pack > 1) {
+      __syncthreads();
+    } else {
+      __syncwarp();
+    }
+
+    MmaAccumulator scores[kNT];
+#pragma unroll
+    for (int t = 0; t < kNT; ++t) clear_fragment(scores[t]);
+#pragma unroll
+    for (int d = 0; d < kHeadMmaTiles; ++d) {
+      const int chunk = (((d & 3) * 16 + b_col) >> 3) ^ lr;
+      MmaOperand key[kNT];
+#pragma unroll
+      for (int t = 0; t < kNT; ++t) {
+        ldm_x4(key[t],
+               &sk[cur][d >> 2][(2 * t + (lu >> 1)) * 8 + lr][chunk * 8]);
+      }
+#pragma unroll
+      for (int t = 0; t < kNT; ++t) {
+        mma_bf16(scores[t], qfrag[d], key[t], scores[t]);
+      }
+    }
+
+    if (warp == 0 && has_next) {
+      const int phys_n =
+          load_phys_page(tbl, pg + 1, p.table_width, p.num_pages);
+      copy_page64(&sv[nxt][0][0][0], p.v + int64_t(phys_n) * p.vp, p.vt * 2);
+      asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+    }
+
+    const int begin = pg << 6;
+    float peak[2] = {-INFINITY, -INFINITY};
+    if (begin >= lo && begin + 63 <= pos) {
+#pragma unroll
+      for (int t = 0; t < kNT; ++t) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int tau = (i >> 1) & 1;
+          peak[tau] = fmaxf(peak[tau], scores[t].x[i]);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int t = 0; t < kNT; ++t) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int col = begin + (2 * t + (i >> 2)) * 8 + 2 * t0 + (i & 1);
+          const int tau = (i >> 1) & 1;
+          const float x = (col >= lo && col <= pos) ? scores[t].x[i] : -INFINITY;
+          scores[t].x[i] = x;
+          peak[tau] = fmaxf(peak[tau], x);
+        }
+      }
+    }
+
+    float rescale[2];
+#pragma unroll
+    for (int tau = 0; tau < 2; ++tau) {
+      const float tile_peak = head_max(peak[tau]) * scale2;
+      const float next = fmaxf(maximum[tau], tile_peak);
+      rescale[tau] = (next > -INFINITY) ? __exp2f(maximum[tau] - next) : 1.f;
+      denom[tau] *= rescale[tau];
+      maximum[tau] = next;
+    }
+#pragma unroll
+    for (int d = 0; d < kHeadMmaTiles; ++d) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        output[d].x[i] *= rescale[(i >> 1) & 1];
+      }
+    }
+
+    MmaOperand prob[kNT];
+#pragma unroll
+    for (int t = 0; t < kNT; ++t) {
+#pragma unroll
+      for (int i = 0; i < 8; i += 2) {
+        const int tau = (i >> 1) & 1;
+        float a = 0.f, b = 0.f;
+        if (maximum[tau] > -INFINITY) {
+          a = __exp2f(fmaf(scores[t].x[i], scale2, -maximum[tau]));
+          b = __exp2f(fmaf(scores[t].x[i + 1], scale2, -maximum[tau]));
+          denom[tau] += a + b;
+        }
+        *reinterpret_cast<__ppu_bfloat162*>(&prob[t].x[i >> 1]) =
+            __floats2bfloat162_rn(a, b);
+      }
+    }
+
+    if (warp == 0) {
+      if (has_next) {
+        asm volatile("ppu.cp.async.wait_group 2;\n\t" ::: "memory");
+      } else {
+        asm volatile("ppu.cp.async.wait_group 0;\n\t" ::: "memory");
+      }
+    }
+    if constexpr (Pack > 1) {
+      __syncthreads();
+    } else {
+      __syncwarp();
+    }
+
+    if (warp == 0 && (pg + 2 <= p_end)) {
+      const int phys_n2 =
+          load_phys_page(tbl, pg + 2, p.table_width, p.num_pages);
+      copy_page64(&sk[cur][0][0][0], p.k + int64_t(phys_n2) * p.kp, p.kt * 2);
+      asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+    }
+
+#pragma unroll
+    for (int t = 0; t < kNT; ++t) {
+#pragma unroll
+      for (int d = 0; d < kHeadMmaTiles; ++d) {
+        MmaOperand value;
+        const int chunk = (((d & 3) * 16 + a_col) >> 3) ^ lr;
+        ldm_x4_trans(
+            value, &sv[cur][d >> 2][(2 * t + (lu & 1)) * 8 + lr][chunk * 8]);
+        mma_bf16(output[d], prob[t], value, output[d]);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int tau = 0; tau < 2; ++tau) {
+    const int h = head + tau * 8;
+    const float sum = head_sum(denom[tau]);
+    const float inv = (sum > 0.f) ? (1.f / sum) : 0.f;
+    const float gx = __bfloat162float(p.gate[int64_t(row) * p.gs + h * p.gh]);
+    const float g = __bfloat162float(
+        __float2bfloat16_rn(__fdiv_rn(1.f, 1.f + __exp2f(-gx * kLog2e))));
+    __ppu_bfloat16* out_row = p.out + int64_t(row) * p.os + h * p.oh;
+#pragma unroll
+    for (int d = 0; d < kHeadMmaTiles; ++d) {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int dim = d * 16 + 2 * t0 + half * 8;
+        const int i = 2 * tau + 4 * half;
+        const float a =
+            __bfloat162float(__float2bfloat16_rn(output[d].x[i] * inv)) * g;
+        const float b =
+            __bfloat162float(__float2bfloat16_rn(output[d].x[i + 1] * inv)) * g;
+        *reinterpret_cast<__ppu_bfloat162*>(out_row + dim) =
+            __floats2bfloat162_rn(a, b);
+      }
+    }
+  }
+#endif
+}
+
+// Multi-split (Split in {2, 4}) Pack x Split AIU pipeline with per-split
+// bar.sync and zero-division bank-conflict-free parallel FP32 epilogue.
+template <int Pack, int Split>
+__global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_kernel(
+    Args p) {
+#if __HGGC_ARCH__ >= 150
+  constexpr float kLog2e = 1.4426950408889634f;
+  const int warp = __builtin_ppu_to_uniform_b32(threadIdx.x >> 5);
+  const int split_id = warp / Pack;
+  const int tok_id = warp % Pack;
+  const int first_token = blockIdx.x * Pack;
+  const int row = first_token + tok_id;
+  const int request = first_token / p.query_len;
+  const int lane = threadIdx.x & 31;
+  const int t0 = lane & 3, lr = lane & 7, lu = lane >> 3, head = lane >> 2;
+  const int a_col = 8 * (lu >> 1), b_col = 8 * (lu & 1);
+
+  const int seq_len = p.lengths[int64_t(request) * p.length_stride];
+  const int end_base = seq_len - (p.query_len - 1) + (first_token % p.query_len);
+  const int pos = end_base - 1 + tok_id;
+  const int lo = max(0, pos - 511);
+
+  const int cta_lo = max(0, (end_base - 1) - 511);
+  const int cta_hi = (end_base - 1) + (Pack - 1);
+  const int p_start_all = cta_lo >> 6;
+  const int p_end_all = (cta_hi >= 0) ? (cta_hi >> 6) : -1;
+
+  const int my_p0 = p_start_all + split_id;
+  const bool has_work = (my_p0 <= p_end_all);
+
+  __shared__ __align__(128) union {
+    struct {
+      __ppu_bfloat16 kv_buf[Split][2][3][64][64];
+    } kv;
+    struct {
+      float all[Pack][Split][16][kHeadDimPad];
+    } red;
+  } smem;
+  __shared__ float s_peaks[Pack][Split][16];
+  __shared__ float s_norms[Pack][Split][16];
+  __shared__ float s_weights[Pack][Split][16];
+  __shared__ float s_gates[Pack][16];
+
+  const int32_t* tbl = p.table + int64_t(request) * p.table_stride;
+
+  if (has_work && tok_id == 0) {
+    const int phys0 = load_phys_page(tbl, my_p0, p.table_width, p.num_pages);
+    copy_page64(&smem.kv.kv_buf[split_id][0][0][0][0],
+                p.k + int64_t(phys0) * p.kp, p.kt * 2);
+    asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+    copy_page64(&smem.kv.kv_buf[split_id][1][0][0][0],
+                p.v + int64_t(phys0) * p.vp, p.vt * 2);
+    asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+  }
+
+  MmaOperand qfrag[kHeadMmaTiles];
+  MmaAccumulator output[kHeadMmaTiles];
+#pragma unroll
+  for (int d = 0; d < kHeadMmaTiles; ++d) {
+    clear_fragment(output[d]);
+#pragma unroll
+    for (int tau = 0; tau < 2; ++tau) {
+      const auto* src = p.q + int64_t(row) * p.qs + (head + tau * 8) * p.qh;
+      qfrag[d].x[tau] = *reinterpret_cast<const uint32_t*>(src + 16 * d + 2 * t0);
+      qfrag[d].x[tau + 2] =
+          *reinterpret_cast<const uint32_t*>(src + 16 * d + 2 * t0 + 8);
+    }
+  }
+
+  float maximum[2] = {-INFINITY, -INFINITY};
+  float denom[2] = {0.f, 0.f};
+  const float scale2 = p.scale * kLog2e;
+
+  for (int pg = my_p0, it = 0; pg <= p_end_all; pg += Split, ++it) {
+    const int next_pg = pg + Split;
+    const bool has_next = (next_pg <= p_end_all);
+
+    if (tok_id == 0) {
+      asm volatile("ppu.cp.async.wait_group 1;\n\t" ::: "memory");
+    }
+    sync_split<Pack>(split_id);
+
+    MmaAccumulator scores[kNT];
+#pragma unroll
+    for (int t = 0; t < kNT; ++t) clear_fragment(scores[t]);
+#pragma unroll
+    for (int d = 0; d < kHeadMmaTiles; ++d) {
+      const int chunk = (((d & 3) * 16 + b_col) >> 3) ^ lr;
+      MmaOperand key[kNT];
+#pragma unroll
+      for (int t = 0; t < kNT; ++t) {
+        ldm_x4(key[t],
+               &smem.kv.kv_buf[split_id][0][d >> 2][(2 * t + (lu >> 1)) * 8 + lr]
+                              [chunk * 8]);
+      }
+#pragma unroll
+      for (int t = 0; t < kNT; ++t) {
+        mma_bf16(scores[t], qfrag[d], key[t], scores[t]);
+      }
+    }
+
+    const int begin = pg << 6;
+    float peak[2] = {-INFINITY, -INFINITY};
+    if (begin >= lo && begin + 63 <= pos) {
+#pragma unroll
+      for (int t = 0; t < kNT; ++t) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          peak[(i >> 1) & 1] = fmaxf(peak[(i >> 1) & 1], scores[t].x[i]);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int t = 0; t < kNT; ++t) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int col = begin + (2 * t + (i >> 2)) * 8 + 2 * t0 + (i & 1);
+          const int tau = (i >> 1) & 1;
+          const float x = (col >= lo && col <= pos) ? scores[t].x[i] : -INFINITY;
+          scores[t].x[i] = x;
+          peak[tau] = fmaxf(peak[tau], x);
+        }
+      }
+    }
+
+    if (it == 0) {
+#pragma unroll
+      for (int tau = 0; tau < 2; ++tau) {
+        maximum[tau] = head_max(peak[tau]) * scale2;
+      }
+    } else {
+      float rescale[2];
+#pragma unroll
+      for (int tau = 0; tau < 2; ++tau) {
+        const float tile_peak = head_max(peak[tau]) * scale2;
+        const float next = fmaxf(maximum[tau], tile_peak);
+        rescale[tau] = (next > -INFINITY) ? __exp2f(maximum[tau] - next) : 1.f;
+        denom[tau] *= rescale[tau];
+        maximum[tau] = next;
+      }
+#pragma unroll
+      for (int d = 0; d < kHeadMmaTiles; ++d) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          output[d].x[i] *= rescale[(i >> 1) & 1];
+        }
+      }
+    }
+
+    MmaOperand prob[kNT];
+#pragma unroll
+    for (int t = 0; t < kNT; ++t) {
+#pragma unroll
+      for (int i = 0; i < 8; i += 2) {
+        const int tau = (i >> 1) & 1;
+        float a = 0.f, b = 0.f;
+        if (maximum[tau] > -INFINITY) {
+          a = __exp2f(fmaf(scores[t].x[i], scale2, -maximum[tau]));
+          b = __exp2f(fmaf(scores[t].x[i + 1], scale2, -maximum[tau]));
+          denom[tau] += a + b;
+        }
+        *reinterpret_cast<__ppu_bfloat162*>(&prob[t].x[i >> 1]) =
+            __floats2bfloat162_rn(a, b);
+      }
+    }
+
+    if (tok_id == 0) {
+      asm volatile("ppu.cp.async.wait_group 0;\n\t" ::: "memory");
+    }
+    sync_split<Pack>(split_id);
+
+    if (tok_id == 0 && has_next) {
+      const int phys_n =
+          load_phys_page(tbl, next_pg, p.table_width, p.num_pages);
+      copy_page64(&smem.kv.kv_buf[split_id][0][0][0][0],
+                  p.k + int64_t(phys_n) * p.kp, p.kt * 2);
+      asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+    }
+
+#pragma unroll
+    for (int t = 0; t < kNT; ++t) {
+#pragma unroll
+      for (int d = 0; d < kHeadMmaTiles; ++d) {
+        MmaOperand value;
+        const int chunk = (((d & 3) * 16 + a_col) >> 3) ^ lr;
+        ldm_x4_trans(
+            value,
+            &smem.kv.kv_buf[split_id][1][d >> 2][(2 * t + (lu & 1)) * 8 + lr]
+                           [chunk * 8]);
+        mma_bf16(output[d], prob[t], value, output[d]);
+      }
+    }
+
+    if (has_next) {
+      sync_split<Pack>(split_id);
+      if (tok_id == 0) {
+        const int phys_n =
+            load_phys_page(tbl, next_pg, p.table_width, p.num_pages);
+        copy_page64(&smem.kv.kv_buf[split_id][1][0][0][0],
+                    p.v + int64_t(phys_n) * p.vp, p.vt * 2);
+        asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+      }
+    }
+  }
+
+  __syncthreads();
+#pragma unroll
+  for (int tau = 0; tau < 2; ++tau) {
+    const int h = head + tau * 8;
+    const float sum = head_sum(denom[tau]);
+    if (t0 == 0) {
+      s_peaks[tok_id][split_id][h] = maximum[tau];
+      s_norms[tok_id][split_id][h] = sum;
+    }
+#pragma unroll
+    for (int d = 0; d < kHeadMmaTiles; ++d) {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int dim = d * 16 + 2 * t0 + half * 8;
+        const int i = 2 * tau + 4 * half;
+        *reinterpret_cast<float2*>(&smem.red.all[tok_id][split_id][h][dim]) =
+            make_float2(output[d].x[i], output[d].x[i + 1]);
+      }
+    }
+  }
+  __syncthreads();
+
+  if (threadIdx.x < Pack * 16) {
+    const int tk = threadIdx.x >> 4;
+    const int h = threadIdx.x & 15;
+    float peak = -INFINITY;
+#pragma unroll
+    for (int s = 0; s < Split; ++s) peak = fmaxf(peak, s_peaks[tk][s][h]);
+    float sum = 0.f, ws[Split];
+#pragma unroll
+    for (int s = 0; s < Split; ++s) {
+      ws[s] = (peak > -INFINITY) ? __exp2f(s_peaks[tk][s][h] - peak) : 0.f;
+      sum += s_norms[tk][s][h] * ws[s];
+    }
+    const float inv = (sum > 0.f) ? (1.f / sum) : 0.f;
+#pragma unroll
+    for (int s = 0; s < Split; ++s) s_weights[tk][s][h] = ws[s] * inv;
+    const float gx =
+        __bfloat162float(p.gate[int64_t(first_token + tk) * p.gs + h * p.gh]);
+    s_gates[tk][h] = __bfloat162float(
+        __float2bfloat16_rn(__fdiv_rn(1.f, 1.f + __exp2f(-gx * kLog2e))));
+  }
+  __syncthreads();
+
+  constexpr int kHeadsPerSplit = 16 / Split;
+  const int h_base = split_id * kHeadsPerSplit;
+  __ppu_bfloat16* out_tok = p.out + int64_t(first_token + tok_id) * p.os;
+#pragma unroll
+  for (int hi = 0; hi < kHeadsPerSplit; ++hi) {
+    const int h = h_base + hi;
+    const float g = s_gates[tok_id][h];
+    float ws[Split];
+#pragma unroll
+    for (int s = 0; s < Split; ++s) ws[s] = s_weights[tok_id][s][h];
+    __ppu_bfloat16* out_h = out_tok + h * p.oh;
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+      const int d = (c * 32 + lane) * 2;
+      float a = 0.f, b = 0.f;
+#pragma unroll
+      for (int s = 0; s < Split; ++s) {
+        const float2 v =
+            *reinterpret_cast<const float2*>(&smem.red.all[tok_id][s][h][d]);
+        a = fmaf(v.x, ws[s], a);
+        b = fmaf(v.y, ws[s], b);
+      }
+      *reinterpret_cast<__ppu_bfloat162*>(out_h + d) = __floats2bfloat162_rn(
+          __bfloat162float(__float2bfloat16_rn(a)) * g,
+          __bfloat162float(__float2bfloat16_rn(b)) * g);
+    }
+  }
+#endif
+}
+
+void run(const at::Tensor& query, const at::Tensor& key_cache,
+         const at::Tensor& value_cache, const at::Tensor& block_table,
+         const at::Tensor& seq_lens, const at::Tensor& gate,
+         const at::Tensor& output, double scale, int64_t query_len,
+         int64_t pack, int64_t split) {
+  TORCH_CHECK(query.is_cuda() && key_cache.is_cuda() && value_cache.is_cuda() &&
+                  block_table.is_cuda() && seq_lens.is_cuda() &&
+                  gate.is_cuda() && output.is_cuda(),
+              "step5_swa_native_decode expects CUDA/PPU tensors");
+  TORCH_CHECK(query.scalar_type() == at::kBFloat16 &&
+                  key_cache.scalar_type() == at::kBFloat16 &&
+                  value_cache.scalar_type() == at::kBFloat16 &&
+                  gate.scalar_type() == at::kBFloat16 &&
+                  output.scalar_type() == at::kBFloat16,
+              "step5_swa_native_decode expects BF16 query/key/value/gate/output");
+  TORCH_CHECK(block_table.scalar_type() == at::kInt &&
+                  seq_lens.scalar_type() == at::kInt,
+              "step5_swa_native_decode expects int32 block_table and seq_lens");
+  TORCH_CHECK(query.dim() == 3 && query.size(1) == 16 &&
+                  query.size(2) == kHeadDim,
+              "step5_swa_native_decode expects query shape [tokens, 16, 192]");
+  TORCH_CHECK(key_cache.dim() == 4 && key_cache.size(1) == 64 &&
+                  key_cache.size(2) == 1 && key_cache.size(3) == kHeadDim &&
+                  value_cache.dim() == 4 && value_cache.size(1) == 64 &&
+                  value_cache.size(2) == 1 && value_cache.size(3) == kHeadDim,
+              "step5_swa_native_decode expects KV shape [pages, 64, 1, 192]");
+  TORCH_CHECK(output.sizes() == query.sizes() && gate.dim() == 2 &&
+                  gate.size(0) == query.size(0) && gate.size(1) == 16,
+              "step5_swa_native_decode output/gate shape mismatch");
+  TORCH_CHECK(query.stride(2) == 1 && key_cache.stride(3) == 1 &&
+                  value_cache.stride(3) == 1 && output.stride(2) == 1 &&
+                  block_table.stride(1) == 1,
+              "step5_swa_native_decode expects unit last-dim strides");
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(query.data_ptr()) & 3) == 0 &&
+                  (reinterpret_cast<uintptr_t>(output.data_ptr()) & 3) == 0 &&
+                  (query.stride(0) & 1) == 0 && (query.stride(1) & 1) == 0 &&
+                  (output.stride(0) & 1) == 0 && (output.stride(1) & 1) == 0,
+              "step5_swa_native_decode expects 4-byte aligned query/output with even outer strides");
+  const int64_t rows = query.size(0);
+  TORCH_CHECK(query_len > 0 && pack > 0 && rows % pack == 0 &&
+                  query_len % pack == 0,
+              "step5_swa_native_decode invalid rows/query_len/pack");
+  if (rows == 0) return;
+
+  Args p{};
+  p.q = reinterpret_cast<const __ppu_bfloat16*>(query.data_ptr());
+  p.k = reinterpret_cast<const __ppu_bfloat16*>(key_cache.data_ptr());
+  p.v = reinterpret_cast<const __ppu_bfloat16*>(value_cache.data_ptr());
+  p.gate = reinterpret_cast<const __ppu_bfloat16*>(gate.data_ptr());
+  p.table = block_table.data_ptr<int32_t>();
+  p.lengths = seq_lens.data_ptr<int32_t>();
+  p.out = reinterpret_cast<__ppu_bfloat16*>(output.data_ptr());
+  p.kp = key_cache.stride(0);
+  p.kt = key_cache.stride(1);
+  p.vp = value_cache.stride(0);
+  p.vt = value_cache.stride(1);
+  p.table_stride = block_table.stride(0);
+  p.length_stride = seq_lens.stride(0);
+  p.qs = query.stride(0);
+  p.qh = query.stride(1);
+  p.gs = gate.stride(0);
+  p.gh = gate.stride(1);
+  p.os = output.stride(0);
+  p.oh = output.stride(1);
+  p.scale = static_cast<float>(scale);
+  p.query_len = static_cast<int>(query_len);
+  p.table_width = static_cast<int>(block_table.size(1));
+  p.num_pages = static_cast<int>(std::min(key_cache.size(0), value_cache.size(0)));
+
+  const auto stream = get_current_cuda_stream(query.get_device());
+  const int grid = static_cast<int>(rows / pack);
+  if (pack == 4 && split == 1) {
+    swa_aiu_direct_kernel<4><<<grid, 128, 0, stream>>>(p);
+  } else if (pack == 2 && split == 4) {
+    swa_aiu_split_kernel<2, 4><<<grid, 256, 0, stream>>>(p);
+  } else if (pack == 4 && split == 2) {
+    swa_aiu_split_kernel<4, 2><<<grid, 256, 0, stream>>>(p);
+  } else if (pack == 4 && split == 4) {
+    swa_aiu_split_kernel<4, 4><<<grid, 512, 0, stream>>>(p);
+  } else {
+    TORCH_CHECK(false, "step5_swa_native_decode unsupported (pack, split)=(",
+                pack, ", ", split, ")");
+  }
+  step5_runtime::check(hggcGetLastError());
+}
+
+}  // namespace step5_swa_native
+
+TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
+  m.def(
+      "step5_swa_native_decode(Tensor query, Tensor key_cache, "
+      "Tensor value_cache, Tensor block_table, Tensor seq_lens, Tensor gate, "
+      "Tensor(a!) output, float scale, int query_len, int pack, "
+      "int split) -> ()");
+}
+
+TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
+  m.impl("step5_swa_native_decode", &step5_swa_native::run);
+}

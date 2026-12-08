@@ -403,7 +403,8 @@ inline bool can_stream_compact(const Decode& p) {
 }
 
 template <RegionLayout Layout>
-inline void launch_stream(Decode p, const at::TensorOptions& options, hggcStream_t stream) {
+inline void launch_stream(Decode p, const at::TensorOptions& options, hggcStream_t stream,
+                          bool preprepared = false) {
   const int partial_rows = p.rows * p.heads * kStreamSplits;
   auto partial = at::empty({partial_rows, kHeadDim}, options);
   auto stats = at::empty({partial_rows, 2}, options);
@@ -412,11 +413,13 @@ inline void launch_stream(Decode p, const at::TensorOptions& options, hggcStream
   p.splits = kStreamSplits;
   at::Tensor plan;
   if constexpr (Layout == RegionLayout::Prepared) {
-    plan = at::empty({p.rows, p.slots}, options.dtype(at::kLong));
-    auto* entries = plan.data_ptr<int64_t>();
-    prepare_decode_regions<<<p.rows, 256, 0, stream>>>(p, entries);
-    p.regions = entries;
-    p.rs = p.slots;
+    if (!preprepared) {
+      plan = at::empty({p.rows, p.slots}, options.dtype(at::kLong));
+      auto* entries = plan.data_ptr<int64_t>();
+      prepare_decode_regions<<<p.rows, 256, 0, stream>>>(p, entries);
+      p.regions = entries;
+      p.rs = p.slots;
+    }
   }
   stream_attention<Layout><<<p.rows * kStreamSplits / 4, 128, 0, stream>>>(p);
   merge_attention_fragments<<<p.rows*(kHeadMmaTiles / kMergeWarps), 32 * kMergeWarps, 0, stream>>>(

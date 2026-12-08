@@ -192,6 +192,10 @@ def test_fallback_gate_rejects_both_masks():
         "stride",
         "window",
         "mtp",
+        "single",
+        "verify-two",
+        "verify-three",
+        "packed",
         "splits",
         "pack",
     ],
@@ -208,7 +212,9 @@ def test_mtp_swa_kernel_dispatch(monkeypatch, change):
     bf16 = object()
     calls = []
 
-    def optimized(*args):
+    def optimized(*args, **kwargs):
+        assert args[-1] == cfg["query_len"]
+        assert kwargs["pack"] == (2 if change in (None, "packed") else cfg["pack"])
         calls.append("optimized")
 
     def fallback(*args, **kwargs):
@@ -220,8 +226,9 @@ def test_mtp_swa_kernel_dispatch(monkeypatch, change):
         "torch": SimpleNamespace(bfloat16=bf16),
         "original_swa": fallback,
         "current_platform": SimpleNamespace(
-            has_device_capability=lambda capability: capability == 89
-            and change != "capability"
+            has_device_capability=lambda capability: (
+                capability == 89 and change != "capability"
+            )
         ),
     }
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(PATH), "exec"), ns)
@@ -233,6 +240,17 @@ def test_mtp_swa_kernel_dispatch(monkeypatch, change):
         q.dtype = object()
     elif change == "rows":
         q.shape = (32, 16, 192)
+    elif change in ("single", "verify-two", "verify-three"):
+        rows, qlen, splits = {
+            "single": (36, 1, 2),
+            "verify-two": (40, 2, 1),
+            "verify-three": (48, 3, 1),
+        }[change]
+        q.shape = (rows, 16, 192)
+        cfg.update(query_len=qlen, splits=splits)
+    elif change == "packed":
+        q.shape = (128, 16, 192)
+        cfg.update(pack=4, splits=2)
     elif change == "page":
         kv.shape = (32, 32, 1, 192)
     elif change == "stride":
@@ -246,4 +264,8 @@ def test_mtp_swa_kernel_dispatch(monkeypatch, change):
         }[change]
         cfg[key] = value
     ns["swa_decode_gated"](q, kv, kv, table, None, None, q, **cfg)
-    assert calls == ["optimized" if change is None else "fallback"]
+    assert calls == [
+        "optimized"
+        if change in (None, "single", "verify-two", "verify-three", "packed")
+        else "fallback"
+    ]
