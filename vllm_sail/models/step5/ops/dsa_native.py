@@ -29,6 +29,8 @@ def compiled_op(kind):
     # registers the namespace).
     from vllm_sail import _custom_ops
 
+    if kind == "prefill_fp8":
+        return _custom_ops.step5_dsa_fp8_prefill_op()
     return _custom_ops.step5_dsa_native_op(kind)
 
 
@@ -179,20 +181,22 @@ def decode_op_kind(device):
     )
 
 
+def prefill_dispatch_kind(device, fp8):
+    """Op kind dispatched by prefill: FP8 when enabled, else BF16/SM80."""
+    return "prefill_fp8" if fp8 else prefill_op_kind(device)
+
+
 def device_reason(device, *, prefill=False):
-    """Admit both phases on 810E and M890P; ``prefill`` only names the caller."""
+    """Admit both phases on cap (8, 0) and (8, 9); ``prefill`` only names the caller."""
     if torch.device(device).type != "cuda":
         return "device"
     try:
         capability = tuple(torch.cuda.get_device_capability(device))
-        # The launchers of dsa_sm80 serve prefill and decode on Zhenwu 810E.
-        if capability == (8, 0):
+        if capability in ((8, 0), (8, 9)):
             return None
-        if capability != (8, 9) or "890P" not in torch.cuda.get_device_name(device):
-            return "non_890p"
+        return "unsupported_capability"
     except (RuntimeError, AssertionError):
         return "device_properties"
-    return None
 
 
 def valid_scale(scale):
@@ -232,6 +236,11 @@ def candidate_reason(shape, dtype, device, block, width, scale):
 
         if envs.VLLM_SAIL_STEP5_DSA_PREFILL_FP8:
             return "sm80_fp8_prefill"
+    elif kind == "prefill":
+        from vllm_sail import envs
+
+        if envs.VLLM_SAIL_STEP5_DSA_PREFILL_FP8:
+            kind = prefill_dispatch_kind(device, True)
     return "missing_op" if compiled_op(kind) is None else None
 
 
@@ -522,6 +531,7 @@ class NativePrefill:
     """Prebuilt consumer keeping upstream's nine-field runtime adapter protocol."""
 
     query_buffer = True
+    dispatches_fp8 = False
 
     def __init__(
         self,
@@ -601,7 +611,10 @@ class NativePrefill:
         reason = device_reason(query.device, prefill=True)
         if reason is not None:
             return reason
-        if compiled_op(prefill_op_kind(query.device)) is None:
+        if (
+            compiled_op(prefill_dispatch_kind(query.device, self.dispatches_fp8))
+            is None
+        ):
             return "missing_op"
         n = self.query_shape[0]
         if (
@@ -818,7 +831,7 @@ class NativePrefill:
             )
             if reason:
                 raise ValueError("native batched launch contract failed: " + reason)
-            op = compiled_op(prefill_op_kind(query.device))
+            op = compiled_op(prefill_dispatch_kind(query.device, self.dispatches_fp8))
             if op is None:
                 raise RuntimeError("native op became unavailable after binding")
             # Never resubmit, even after a failed launch; the outer finally releases.
@@ -878,11 +891,9 @@ def fp8_prefill_request(query, cache, regions, pages, positions, kv_len, scale, 
 class NativeFP8Prefill(NativePrefill):
     """Opt-in native FP8 consumer for BF16 D192 input and paged KV."""
 
-    def bind(self, query, cache, table, starts, output, k_scale, v_scale):
-        from vllm_sail import _custom_ops
+    dispatches_fp8 = True
 
-        if _custom_ops.step5_dsa_fp8_prefill_op() is None:
-            raise RuntimeError("Step5 FP8 prefill requires rebuilt SAIL kernels")
+    def bind(self, query, cache, table, starts, output, k_scale, v_scale):
         if not output.is_contiguous():
             return "fp8_prefill_output"
         reason = super().bind(query, cache, table, starts, output, k_scale, v_scale)

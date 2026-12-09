@@ -1596,6 +1596,11 @@ def native_submission_namespace():
         for n in tree.body
         if isinstance(n, ast.FunctionDef) and n.name == "_submit_attention"
     )
+    dispatch_kind = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "prefill_dispatch_kind"
+    )
     cls = next(
         n
         for n in tree.body
@@ -1610,7 +1615,7 @@ def native_submission_namespace():
     namespace = {}
     exec(
         compile(
-            ast.Module(body=[submit, *methods], type_ignores=[]),
+            ast.Module(body=[submit, dispatch_kind, *methods], type_ignores=[]),
             "native_submission",
             "exec",
         ),
@@ -1676,8 +1681,11 @@ def test_native_batch_selection_copy_is_not_attention_submission(sparse, monkeyp
         "Plan",
         (),
         {
-            name: namespace[name]
-            for name in ("prepare_chunk", "finish", "_submit_batched")
+            "dispatches_fp8": False,
+            **{
+                name: namespace[name]
+                for name in ("prepare_chunk", "finish", "_submit_batched")
+            },
         },
     )
     q, cache, selected = View((2, 8, 192)), View((4, 1, 64, 384)), View((2, 4))

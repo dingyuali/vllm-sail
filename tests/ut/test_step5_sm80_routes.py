@@ -384,10 +384,12 @@ def test_sm89_indexer_retains_per_token_configuration(monkeypatch):
         ((8, 0), "PPU-ZW810E", False, None),
         ((8, 9), "ZW-M890P", True, None),
         ((8, 9), "ZW-M890P", False, None),
-        ((8, 9), "other", True, "non_890p"),
-        ((8, 9), "other", False, "non_890p"),
-        ((9, 0), "other", True, "non_890p"),
-        ((9, 0), "other", False, "non_890p"),
+        ((8, 9), "ZW-M890L", True, None),
+        ((8, 9), "ZW-M890L", False, None),
+        ((8, 9), "other", True, None),
+        ((8, 9), "other", False, None),
+        ((9, 0), "other", True, "unsupported_capability"),
+        ((9, 0), "other", False, "unsupported_capability"),
     ],
 )
 def test_sm80_and_sm89_admission_covers_both_phases(capability, name, prefill, reason):
@@ -452,6 +454,112 @@ def test_sm80_fp8_prefill_setting_keeps_reference_fallback(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "fp8,bf16_op,fp8_op,reason,queried_kind",
+    [
+        (False, True, True, None, "prefill"),
+        (False, False, True, "missing_op", "prefill"),
+        (True, True, True, None, "prefill_fp8"),
+        (True, False, True, None, "prefill_fp8"),
+        (True, True, False, "missing_op", "prefill_fp8"),
+        (True, False, False, "missing_op", "prefill_fp8"),
+    ],
+)
+def test_m890_prefill_gates_on_the_selected_op(
+    monkeypatch, fp8, bf16_op, fp8_op, reason, queried_kind
+):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_PREFILL_FP8", "1" if fp8 else "0")
+    path = ROOT / "vllm_sail/models/step5/ops/dsa_native.py"
+    queried = []
+    ops = {
+        "prefill": object() if bf16_op else None,
+        "prefill_fp8": object() if fp8_op else None,
+    }
+    namespace = {
+        "_INT_MAX": 2147483647,
+        "valid_scale": lambda _: True,
+        "device_reason": lambda *a, **k: None,
+        "prefill_op_kind": lambda _: "prefill",
+        "torch": SimpleNamespace(bfloat16="bf16"),
+        "compiled_op": lambda selected: queried.append(selected) or ops[selected],
+    }
+    _load(path, "prefill_dispatch_kind", namespace)
+    candidate = _load(path, "candidate_reason", namespace)
+    assert candidate((512, 16, 192), "bf16", "cuda:0", 64, 513, 0.1) == reason
+    assert queried == [queried_kind]
+
+
+@pytest.mark.parametrize(
+    "kind,accessor",
+    [("prefill", "native"), ("prefill_fp8", "fp8"), ("decode", "native")],
+)
+def test_compiled_op_routes_fp8_prefill_to_the_fp8_accessor(kind, accessor):
+    path = ROOT / "vllm_sail/models/step5/ops/dsa_native.py"
+    calls = []
+    sentinel = object()
+    namespace = {
+        "_custom_ops": SimpleNamespace(
+            step5_dsa_native_op=lambda k: calls.append(("native", k)) or sentinel,
+            step5_dsa_fp8_prefill_op=lambda: calls.append(("fp8", None)) or sentinel,
+        ),
+    }
+    op = _load(path, "compiled_op", namespace)
+    assert op(kind) is sentinel
+    assert calls == [(accessor, None if accessor == "fp8" else kind)]
+
+
+@pytest.mark.parametrize(
+    "backend_name,ppu,fp8,native_enabled",
+    [
+        ("flashinfer", True, True, False),
+        ("flashinfer", True, False, False),
+        ("native", True, True, True),
+        ("native", True, False, True),
+        ("native", False, True, False),
+    ],
+)
+def test_prefill_backend_gates_native_selection(
+    monkeypatch, backend_name, ppu, fp8, native_enabled
+):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_PREFILL_FP8", "1" if fp8 else "0")
+    path = ROOT / "vllm_sail/patch/performance/step5_dsa_prefill.py"
+    namespace = {
+        "envs": SimpleNamespace(
+            is_set=lambda name: name == "VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND",
+            VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND=backend_name,
+            VLLM_SAIL_STEP5_DSA_PREFILL_PPU=False,
+        ),
+        "current_platform": SimpleNamespace(is_ppu=lambda: ppu),
+        "_REFERENCE": SimpleNamespace(get=lambda: False),
+    }
+    backend = _load(path, "backend", namespace)
+    namespace["backend"] = backend
+    enabled = _load(path, "enabled", namespace)
+    assert backend() == backend_name
+    assert enabled() == native_enabled
+
+
+@pytest.mark.parametrize(
+    "fp8,capability,expected",
+    [
+        (False, (8, 9), "prefill"),
+        (True, (8, 9), "prefill_fp8"),
+        (False, (8, 0), "prefill_sm80"),
+        (True, (8, 0), "prefill_fp8"),
+    ],
+)
+def test_prefill_dispatch_kind_unifies_plan_bind_finish(fp8, capability, expected):
+    path = ROOT / "vllm_sail/models/step5/ops/dsa_native.py"
+    namespace = {
+        "torch": SimpleNamespace(
+            cuda=SimpleNamespace(get_device_capability=lambda _: capability)
+        ),
+    }
+    _load(path, "prefill_op_kind", namespace)
+    kind = _load(path, "prefill_dispatch_kind", namespace)
+    assert kind("cuda:0", fp8) == expected
+
+
+@pytest.mark.parametrize(
     "capability,prefill_kind,decode_kind",
     [((8, 0), "prefill_sm80", "decode_sm80"), ((8, 9), "prefill", "decode")],
 )
@@ -506,6 +614,13 @@ def _prefill_protocol_fixture(batch, capability=(8, 0)):
             return True
 
         def __getitem__(self, index):
+            if isinstance(index, int):
+                return Tensor(
+                    self.shape[1:],
+                    self.dtype,
+                    self.storage,
+                    self.offset + index * self.stride(0),
+                )
             start, end, step = index.indices(self.shape[0])
             assert step == 1
             return Tensor(
@@ -679,6 +794,79 @@ def test_sm80_prefill_failed_batch_launch_cannot_be_retried():
     assert not data.calls
     plan.release()
     assert plan._bound is None and plan._batch is None
+
+
+def test_fp8_only_extension_binds_and_finishes_without_the_bf16_op():
+    data = _prefill_protocol_fixture(True, (8, 9))
+    ns = data.namespace
+    queried, fp8_submits = [], []
+    ns.update(
+        compiled_op=lambda kind: queried.append(kind)
+        or (object() if kind == "prefill_fp8" else None),
+        fp8_prefill_request=lambda *args: fp8_submits.append(args),
+        record_submission=lambda kind: None,
+    )
+    plan = ns["NativeFP8Prefill"](
+        data.q.shape,
+        data.q.device,
+        data.plan.host_positions,
+        data.plan.region_count,
+        data.plan.scale,
+        batch_attention=True,
+    )
+    plan.positions = data.plan.positions
+    plan.owners = data.plan.owners
+    plan.chunk_rows = data.plan.chunk_rows
+    assert plan.dispatches_fp8 is True
+    assert (
+        plan.bind(data.q, data.cache, data.table, [0, 3, 5], data.output, None, None)
+        is None
+    )
+    plan.prepare_chunk(
+        0, data.q[:2], data.cache, data.selected[:2], data.table, data.owners[:2]
+    )
+    plan.prepare_chunk(
+        2, data.q[2:5], data.cache, data.selected, data.table, data.owners[2:5]
+    )
+    plan.finish(data.q, data.cache, data.output[:5])
+    assert plan._finished
+    # One FP8 submission per request; the BF16 op is never queried or launched.
+    assert len(fp8_submits) == 2
+    assert queried and all(kind == "prefill_fp8" for kind in queried)
+
+
+def test_fp8_finish_raises_if_the_op_disappears_after_binding():
+    data = _prefill_protocol_fixture(True, (8, 9))
+    ns = data.namespace
+    ns.update(
+        compiled_op=lambda kind: object() if kind == "prefill_fp8" else None,
+        fp8_prefill_request=lambda *args: None,
+        record_submission=lambda kind: None,
+    )
+    plan = ns["NativeFP8Prefill"](
+        data.q.shape,
+        data.q.device,
+        data.plan.host_positions,
+        data.plan.region_count,
+        data.plan.scale,
+        batch_attention=True,
+    )
+    plan.positions = data.plan.positions
+    plan.owners = data.plan.owners
+    plan.chunk_rows = data.plan.chunk_rows
+    assert (
+        plan.bind(data.q, data.cache, data.table, [0, 3, 5], data.output, None, None)
+        is None
+    )
+    plan.prepare_chunk(
+        0, data.q[:2], data.cache, data.selected[:2], data.table, data.owners[:2]
+    )
+    plan.prepare_chunk(
+        2, data.q[2:5], data.cache, data.selected, data.table, data.owners[2:5]
+    )
+    ns["compiled_op"] = lambda kind: None
+    with pytest.raises(RuntimeError, match="became unavailable after binding"):
+        plan.finish(data.q, data.cache, data.output[:5])
 
 
 @pytest.mark.parametrize(
