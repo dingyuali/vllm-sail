@@ -957,6 +957,45 @@ class DirectScoresLaunch(ByteFP8Launch):
         return _direct_scores_resident
 
     @staticmethod
+    def _native_score_op():
+        try:
+            from vllm_sail import _custom_ops
+
+            return _custom_ops.step5_dsa_decode_score_native_op()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _native_score_eligible(args):
+        if args[21] != 8 or (args[12] % 16) != 0 or (args[22] % 16) != 0:
+            return False
+        # Avoid short-history high-batch regression (M >= 128, seq <= 8K)
+        # without introducing host syncs on CUDA Graph capture/replay paths.
+        if args[23] <= 1024 and args[0].shape[0] >= 128:
+            return False
+        if not all(isinstance(t, torch.Tensor) for t in args[3:12]):
+            return False
+        table, slots, seq_lens, scores = args[3], args[4], args[5], args[6]
+        active, positions, current, lengths, topk_lengths = args[7:12]
+        if (
+            table.dtype != torch.int32
+            or slots.dtype != torch.int64
+            or seq_lens.dtype != torch.int32
+            or scores.dtype != torch.float32
+            or active.dtype != torch.bool
+            or positions.dtype != torch.int64
+            or current.dtype != torch.int64
+            or lengths.dtype != torch.int32
+            or topk_lengths.dtype != torch.int32
+        ):
+            return False
+        if scores.ndim != 2 or scores.stride(1) != 1:
+            return False
+        if not all(t.is_contiguous() for t in args[7:12]):
+            return False
+        return (args[0].data_ptr() % 16) == 0 and (args[2].data_ptr() % 16) == 0
+
+    @staticmethod
     def _submit(call, args, kwargs, backend, source_args=None):
         if not getattr(envs, "VLLM_SAIL_NVTX_PROFILE", False):
             return call(*args, **kwargs)
@@ -992,7 +1031,11 @@ class DirectScoresLaunch(ByteFP8Launch):
         impl = (
             "_direct_scores"
             if backend == "direct_baseline"
-            else "_direct_scores_resident"
+            else (
+                "step5_dsa_decode_score_native"
+                if backend == "direct_mtp_native"
+                else "_direct_scores_resident"
+            )
         )
         return trace_call(
             "score",
@@ -1019,6 +1062,38 @@ class DirectScoresLaunch(ByteFP8Launch):
                 return self._submit(baseline, args, kwargs, "direct_baseline")
             converted = (args[0].view(torch.uint8), *args[1:])
             if guarded_mtp:
+                native_op = self._native_score_op()
+                if native_op is not None and self._native_score_eligible(args):
+                    native_args = (
+                        converted[0],
+                        *args[1:12],
+                        args[12],
+                        args[14],
+                        args[16],
+                        args[17],
+                        args[18],
+                        args[19],
+                        args[20],
+                        args[22],
+                        args[23],
+                        args[24],
+                        args[29],
+                    )
+
+                    class _NativeScoreResult:
+                        name = "step5_dsa_decode_score_native"
+
+                    def _call_native(*call_args):
+                        res = native_op(*call_args)
+                        return _NativeScoreResult if res is None else res
+
+                    return self._submit(
+                        _call_native,
+                        native_args,
+                        {},
+                        "direct_mtp_native",
+                        args,
+                    )
                 tuned_workers = 0
                 if (
                     args[21] == 8

@@ -423,8 +423,13 @@ def _joint_per_token(
     k_scale,
     v_scale,
     FP8_KV: tl.constexpr,
+    LARGE_GRID: tl.constexpr = False,
 ):
     token = tl.program_id(1)
+    if LARGE_GRID:
+        token = token.to(tl.int64) + tl.program_id(2).to(tl.int64) * tl.num_programs(1)
+        if token >= m_num_tokens:
+            return
     slot = tl.program_id(0)
     main_heads: tl.constexpr = (m_NQ // 2 if FP8_KV else m_NQ) + 2 * m_NK
     if slot < main_heads:
@@ -627,11 +632,15 @@ def joint_prepare(
             1,
         )
         heads_per_cta = 4
-        _joint_per_token[(main_heads + heads // heads_per_cta, tokens)](
+        token_groups = triton.cdiv(tokens, 65535)
+        token_rows = triton.cdiv(tokens, token_groups)
+        grid = (main_heads + heads // heads_per_cta, token_rows, token_groups)
+        _joint_per_token[grid](
             *main,
             *indexer,
             PAIRED=paired,
             HEADS_PER_CTA=heads_per_cta,
+            LARGE_GRID=token_groups > 1,
             k_scale=k_scale,
             v_scale=v_scale,
             FP8_KV=fp8_kv,

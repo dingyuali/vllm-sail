@@ -33,6 +33,20 @@ void step5_dsa_update_verify(
     torch::Tensor const&, torch::Tensor const&, torch::Tensor const&,
     torch::Tensor const&, torch::Tensor const&, torch::Tensor const&,
     torch::Tensor&, torch::Tensor&, int64_t);
+void step5_dsa_decode_score_native(
+    torch::Tensor const&, torch::Tensor const&, torch::Tensor const&,
+    torch::Tensor const&, torch::Tensor const&, torch::Tensor const&,
+    torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&,
+    torch::Tensor&, torch::Tensor&, int64_t, int64_t, int64_t, int64_t,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+void step5_dsa_prefill_score_native(
+    torch::Tensor const&, torch::Tensor const&, torch::Tensor const&,
+    torch::Tensor const&, torch::Tensor const&, torch::Tensor&,
+    int64_t, int64_t, int64_t);
+void step5_dsa_prefill_score_bucketed(
+    torch::Tensor const&, torch::Tensor const&, torch::Tensor const&,
+    torch::Tensor const&, torch::Tensor const&, torch::Tensor&,
+    int64_t, int64_t, int64_t, at::IntArrayRef);
 }
 
 namespace {
@@ -117,6 +131,19 @@ TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
   m.def("step5_dsa_update_verify(Tensor key, Tensor z, Tensor slots, "
         "Tensor query_start_loc, Tensor seq_lens, Tensor ring_base, "
         "Tensor(a!) mean, Tensor(b!) ring, int ring_capacity) -> ()");
+  m.def("step5_dsa_decode_score_native(Tensor q, Tensor w, Tensor mean, "
+        "Tensor table, Tensor slots, Tensor seq_lens, "
+        "Tensor(a!) scores, Tensor(b!) active, Tensor(c!) positions, "
+        "Tensor(d!) current, Tensor(e!) lengths, Tensor(f!) topk_lengths, "
+        "int q_token, int w_token, int table_cols, int table_row, "
+        "int slot_stride, int seq_stride, int cache_pages, int mean_block, "
+        "int capacity, int score_row, int query_len) -> ()");
+  m.def("step5_dsa_prefill_score_native(Tensor query, Tensor pages, "
+        "Tensor weights, Tensor lengths, Tensor spans, Tensor(a!) output, "
+        "int regions, int pages_per_req, int next_n) -> ()");
+  m.def("step5_dsa_prefill_score_bucketed(Tensor query, Tensor pages, "
+        "Tensor weights, Tensor lengths, Tensor spans, Tensor(a!) output, "
+        "int regions, int pages_per_req, int next_n, int[] buckets) -> ()");
 }
 TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
   m.impl("step5_dsa_selector_v2", &step5_selector_v2_dispatch);
@@ -124,4 +151,10 @@ TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
          &step5_dsa_decode_fused::step5_dsa_decode_select_and_prepare);
   m.impl("step5_dsa_update_verify",
          &step5_dsa_decode_fused::step5_dsa_update_verify);
+  m.impl("step5_dsa_decode_score_native",
+         &step5_dsa_decode_fused::step5_dsa_decode_score_native);
+  m.impl("step5_dsa_prefill_score_native",
+         &step5_dsa_decode_fused::step5_dsa_prefill_score_native);
+  m.impl("step5_dsa_prefill_score_bucketed",
+         &step5_dsa_decode_fused::step5_dsa_prefill_score_bucketed);
 }

@@ -16,15 +16,29 @@ def _direct_launch_fixture(
     from vllm_sail import envs
 
     class Tensor:
-        def __init__(self, dtype, shape, strides):
+        def __init__(self, dtype, shape, strides, *, ptr=0, contiguous=True):
             self.dtype, self.shape, self.strides = dtype, shape, strides
             self.ndim, self.is_cuda, self.device = len(shape), True, "cuda:0"
+            self._ptr = ptr
+            self._contiguous = contiguous
 
         def stride(self, index):
             return self.strides[index]
 
         def view(self, dtype):
-            return Tensor(dtype, self.shape, self.strides)
+            return Tensor(
+                dtype,
+                self.shape,
+                self.strides,
+                ptr=self._ptr,
+                contiguous=self._contiguous,
+            )
+
+        def data_ptr(self):
+            return self._ptr
+
+        def is_contiguous(self):
+            return self._contiguous
 
     class Kernel:
         def __init__(self, name):
@@ -40,6 +54,9 @@ def _direct_launch_fixture(
             float8_e4m3fn="fp8",
             uint8="byte",
             float32="float",
+            int32="int32",
+            int64="int64",
+            bool="bool",
             cuda=SimpleNamespace(get_device_capability=lambda device: capability),
         ),
         current_platform=SimpleNamespace(is_ppu=lambda: ppu),
@@ -349,3 +366,75 @@ def test_direct_jit_error_propagates_without_retry(monkeypatch):
         isinstance(node, ast.Attribute) and node.attr == "DirectScoresLaunch"
         for node in ast.walk(tree)
     )
+
+
+def test_decode_v2_dispatches_native_when_eligible_and_falls_back(monkeypatch):
+    """v2 routes eligible M890 calls to native HGGC op and falls back cleanly."""
+    launch, args, cls = _recorded_direct_fixture(monkeypatch)
+    tensor = type(args[0])
+    args[3:12] = [
+        tensor("int32", (16, 16384), (16384, 1)),
+        tensor("int64", (64,), (1,)),
+        tensor("int32", (16,), (1,)),
+        tensor("float", (64, 131072), (131072, 1)),
+        tensor("bool", (64,), (1,)),
+        tensor("int64", (64,), (1,)),
+        tensor("int64", (64,), (1,)),
+        tensor("int32", (64,), (1,)),
+        tensor("int32", (64,), (1,)),
+    ]
+    native_calls = []
+
+    def fake_native(*native_args):
+        native_calls.append(native_args)
+        return ("native", native_args)
+
+    submitted = []
+
+    def submit(call, actual, kwargs, backend, source_args=None):
+        submitted.append((backend, source_args))
+        return call(*actual, **kwargs)
+
+    monkeypatch.setattr(cls, "_native_score_op", staticmethod(lambda: fake_native))
+    monkeypatch.setattr(cls, "_submit", staticmethod(submit))
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v2")
+
+    tag, native_args = launch[(1, 64)](*args, num_warps=4, enable_fp_fusion=False)
+    assert tag == "native"
+    assert submitted[-1][0] == "direct_mtp_native"
+    assert len(native_args) == 23
+    assert native_args[0].dtype == "byte"
+    assert native_args[12:] == (
+        2048,
+        8,
+        16384,
+        16384,
+        1,
+        1,
+        64530,
+        1179648,
+        131072,
+        131072,
+        4,
+    )
+
+    # Misaligned mean base pointer falls back to Triton direct_mtp.
+    args[2] = tensor("byte", (64530, 8, 256), (1179648, 256, 1), ptr=8)
+    name, grid, _, kwargs = launch[(1, 64)](*args, num_warps=4)
+    assert name == "direct"
+    assert grid == (1, 64)
+    assert kwargs == {"num_warps": 4, "GUARD_MTP": True}
+    assert submitted[-1][0] == "direct_mtp"
+
+    # Short-capacity high-batch (M >= 128, capacity <= 1024) falls back to Triton.
+    args[2] = tensor("byte", (64530, 8, 256), (1179648, 256, 1), ptr=0)
+    short_args = list(args)
+    short_args[0] = tensor("fp8", (128, 1, 8, 256), (2048, 2048, 256, 1))
+    short_args[23] = 1024
+    assert not cls._native_score_eligible(tuple(short_args))
+
+    # Non-v2 mode never calls native_op.
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v1")
+    name, _, _, _ = launch[(1, 64)](*args, num_warps=4)
+    assert name == "direct"
+    assert len(native_calls) == 1

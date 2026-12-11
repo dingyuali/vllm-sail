@@ -23,6 +23,8 @@ def maybe_prepare_prefill(
     key_cache,
     value_cache,
     decode_slots,
+    *,
+    fuse_prepare=False,
 ):
     sparse = owner.sparse_attn
     rows = qkv.shape[0]
@@ -32,7 +34,8 @@ def maybe_prepare_prefill(
         or decode_slots is not None
         or not envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV
         or not current_platform.has_device_capability(89)
-        or not 129 <= rows <= 16384
+        or rows == 0
+        or (rows <= 128 and fuse_prepare)
         or (rows >= 1024 and not envs.VLLM_SAIL_STEP5_INDEXER_PER_TOKEN)
         or key_cache.dtype not in (torch.bfloat16, torch.uint8, torch.float8_e4m3fn)
         or owner.num_kv_heads != 1
