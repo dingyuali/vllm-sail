@@ -336,6 +336,11 @@ Exceeding the budget rejects consolidation before new score metadata/output
 allocation or launch; all groups retain the original 128 MiB chunk behavior,
 with a deduplicated fallback log.
 
+Set `VLLM_SAIL_STEP5_DSA_PREFILL_BUCKETS=1` to use request-bucketed FP32 score
+output on the native M890 H4 prefill path with `VLLM_SAIL_STEP5_DSA_SCORES=v2`
+and DeepSelect. The option defaults to `0`. Unsupported batches use the
+existing scoring path. DeepSelect uses its existing rectangular input API.
+
 `v3` replaces the former `v2 + SCORE_MAX_BYTES=0 + SCORE_GROUPED=1`
 combination. Ordinary H4 prefill chunks reuse the grouped scorer with up to
 16 queries per group. H8, paired H4 and H16 retain their existing chunk

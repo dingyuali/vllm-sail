@@ -255,6 +255,110 @@ def step5_dsa_update_verify(
     )
 
 
+def step5_dsa_decode_score_native_op():
+    """Return the compiled step5_dsa_decode_score_native op, or None if unavailable."""
+    op = getattr(torch.ops._ppu_C, "step5_dsa_decode_score_native", None)
+    if op is None and _ext_loaded("_C"):
+        op = getattr(torch.ops._ppu_C, "step5_dsa_decode_score_native", None)
+    return op
+
+
+def step5_dsa_decode_score_native(
+    q,
+    w,
+    mean,
+    table,
+    slots,
+    seq_lens,
+    scores,
+    active,
+    positions,
+    current,
+    lengths,
+    topk_lengths,
+    q_token,
+    w_token,
+    table_cols,
+    table_row,
+    slot_stride,
+    seq_stride,
+    cache_pages,
+    mean_block,
+    capacity,
+    score_row,
+    query_len,
+) -> None:
+    """Native HGGC FP8 E4M3 decode scorer for Step-5 MTP verify."""
+    _ext_loaded("_C")
+    torch.ops._ppu_C.step5_dsa_decode_score_native(
+        q,
+        w,
+        mean,
+        table,
+        slots,
+        seq_lens,
+        scores,
+        active,
+        positions,
+        current,
+        lengths,
+        topk_lengths,
+        q_token,
+        w_token,
+        table_cols,
+        table_row,
+        slot_stride,
+        seq_stride,
+        cache_pages,
+        mean_block,
+        capacity,
+        score_row,
+        query_len,
+    )
+
+
+def step5_dsa_prefill_score_native_op():
+    """Return the compiled step5_dsa_prefill_score_native op, or None if unavailable."""
+    op = getattr(torch.ops._ppu_C, "step5_dsa_prefill_score_native", None)
+    if op is None and _ext_loaded("_C"):
+        op = getattr(torch.ops._ppu_C, "step5_dsa_prefill_score_native", None)
+    return op
+
+
+def step5_dsa_prefill_score_bucketed_op():
+    """Return the optional rectangular bucket scorer."""
+    op = getattr(torch.ops._ppu_C, "step5_dsa_prefill_score_bucketed", None)
+    if op is None and _ext_loaded("_C"):
+        op = getattr(torch.ops._ppu_C, "step5_dsa_prefill_score_bucketed", None)
+    return op
+
+
+def step5_dsa_prefill_score_native(
+    query,
+    pages,
+    weights,
+    lengths,
+    spans,
+    output,
+    regions: int,
+    pages_per_req: int,
+    next_n: int,
+) -> None:
+    """Native HGGC FP8 E4M3 prefill scorer for Step-5 DSA on Zhenwu M890."""
+    _ext_loaded("_C")
+    torch.ops._ppu_C.step5_dsa_prefill_score_native(
+        query,
+        pages,
+        weights,
+        lengths,
+        spans,
+        output,
+        int(regions),
+        int(pages_per_req),
+        int(next_n),
+    )
+
+
 def step5_dsa_fp8_prefill_op():
     """Return the optional compiled FP8 prefill op."""
     if _ext_loaded("_C"):

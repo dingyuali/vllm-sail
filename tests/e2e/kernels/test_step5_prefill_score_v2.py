@@ -86,6 +86,9 @@ def test_prefill_score_v2_mixed_history(monkeypatch, rows, regions, next_n):
         launches.append((grid[1], config["BULK_TAIL"]))
         return submit(kernel, grid, launch_args, config, *args, **kwargs)
 
+    from vllm_sail import _custom_ops
+
+    monkeypatch.setattr(_custom_ops, "step5_dsa_prefill_score_native_op", lambda: None)
     monkeypatch.setattr(sparse_attention_opt, "_submit_scores", record)
     actual = sparse_attention_opt.grouped_paged_logits(
         *args,
@@ -112,3 +115,185 @@ def test_prefill_score_v2_mixed_history(monkeypatch, rows, regions, next_n):
         atol=0,
         rtol=0,
     )
+
+
+@pytest.mark.parametrize("regions", [4095, 1025])
+def test_prefill_score_native_unaligned_width(monkeypatch, regions):
+    import torch
+
+    from vllm_sail import _custom_ops
+    from vllm_sail.models.step5.ops import sparse_attention_opt
+
+    native_op = _custom_ops.step5_dsa_prefill_score_native_op()
+    if native_op is None:
+        pytest.skip("step5_dsa_prefill_score_native op not compiled")
+
+    torch.manual_seed(17)
+    rows = 35
+    pages = (regions + 31) // 32
+    query = torch.randn(rows, 1, 4, 256, device="cuda", dtype=torch.float32).to(
+        torch.float8_e4m3fn
+    )
+    weights = torch.randn(rows, 1, 4, device="cuda", dtype=torch.float32)
+    packed = torch.empty((pages, 8320), device="cuda", dtype=torch.uint8)
+    packed[:, :8192] = (
+        torch.randn(pages, 8192, device="cuda", dtype=torch.float32)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    packed[:, 8192:] = torch.ones(
+        pages, 32, device="cuda", dtype=torch.float32
+    ).view(torch.uint8)
+    lengths = torch.tensor(
+        [0, 1, 15, 16, 17, 511, 512, 513, regions - 3, regions - 1, regions] * 3
+        + [7, 1023],
+        device="cuda",
+        dtype=torch.int32,
+    )[:rows]
+    spans = torch.tensor(
+        [[0, 32, 0], [32, rows - 32, 0]], device="cuda", dtype=torch.int32
+    )
+
+    native_calls = []
+    original_native = _custom_ops.step5_dsa_prefill_score_native
+
+    def record_native(*args, **kwargs):
+        native_calls.append(1)
+        return original_native(*args, **kwargs)
+
+    monkeypatch.setattr(_custom_ops, "step5_dsa_prefill_score_native", record_native)
+    actual = sparse_attention_opt.grouped_paged_logits(
+        query,
+        weights,
+        packed,
+        lengths,
+        spans,
+        regions,
+        pages,
+        4,
+        1,
+        group_rows=32,
+        grid_cap=8,
+        warps=4,
+        unit_scales_h4=True,
+    )
+    assert native_calls == [1]
+
+    monkeypatch.setattr(_custom_ops, "step5_dsa_prefill_score_native_op", lambda: None)
+    expected = sparse_attention_opt.grouped_paged_logits(
+        query,
+        weights,
+        packed,
+        lengths,
+        spans,
+        regions,
+        pages,
+        4,
+        1,
+        group_rows=32,
+        grid_cap=8,
+        warps=4,
+        unit_scales_h4=True,
+    )
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5, equal_nan=True)
+    for r in range(rows):
+        live = int(lengths[r].item())
+        if live < regions:
+            assert torch.all(actual[r, live:] == float("-inf"))
+
+
+@pytest.mark.parametrize("next_n", [1, 2])
+def test_bucketed_native_prefill_scores_and_pages(next_n):
+    import torch
+    from vllm.models.step5.nvidia.ops.sparse_indexer import PagedPrefillMetadata
+
+    from vllm_sail import _custom_ops
+    from vllm_sail.models.step5.ops.prefill_score_buckets import (
+        bucket_layout,
+        chunk_views,
+        select_bucketed,
+    )
+    from vllm_sail.utils.deep_select import is_deep_select_available
+
+    dense_op = _custom_ops.step5_dsa_prefill_score_native_op()
+    bucket_op = _custom_ops.step5_dsa_prefill_score_bucketed_op()
+    if dense_op is None or bucket_op is None or not is_deep_select_available():
+        pytest.skip("Requires native score kernels and the DeepSelect wheel")
+
+    torch.manual_seed(875)
+    device = "cuda"
+    regions, rows, split = 8192, 128, 64
+    span_rows = [(row, 32, int(row >= split)) for row in range(0, rows, 32)]
+    layout = bucket_layout((0, split, rows), (64, 65536), span_rows, regions)
+    assert len(layout) == 2
+    spans = torch.tensor(span_rows, dtype=torch.int32, device=device)
+    query = (torch.randn(rows, 1, 4, 256, device=device) / 8).to(torch.float8_e4m3fn)
+    summaries = (
+        (torch.randn(512, 32, 1, 260, device=device) / 8)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    weights = torch.randn(rows, 1, 4, device=device)
+    weights[17].zero_()
+    weights[29, 0, 1] = torch.nan
+    token = torch.arange(rows, device=device, dtype=torch.int64)
+    current = (token // 8 + torch.where(token < split, 0, 8176)).contiguous()
+    lengths = (current[next_n - 1 :: next_n] + 1).int().contiguous()
+    dense = torch.empty((rows, regions), device=device)
+    compact = torch.empty(
+        sum((end - begin) * pitch for begin, end, _, _, pitch in layout),
+        device=device,
+    )
+    args = (query, summaries, weights, lengths, spans)
+    dense_op(*args, dense, regions, 256, next_n)
+    bucket_op(
+        *args, compact, regions, 256, next_n, [value for b in layout for value in b]
+    )
+    effective = lengths.repeat_interleave(next_n)
+    for begin, tile in zip(
+        (0, split), chunk_views(compact, layout, 0, rows).views, strict=True
+    ):
+        end = begin + tile.shape[0]
+        valid = torch.arange(tile.shape[1], device=device) < effective[begin:end, None]
+        torch.testing.assert_close(
+            tile[valid],
+            dense[begin:end, : tile.shape[1]][valid],
+            atol=0,
+            rtol=0,
+            equal_nan=True,
+        )
+
+    # The selection chunk spans both buckets and writes absolute page offsets.
+    begin, end = 32, 96
+    current = current[begin:end]
+    owners = (token[begin:end] >= split).int()
+    table = torch.arange(2 * (regions // 8), device=device, dtype=torch.int32).view(
+        2, -1
+    )
+    pointers = torch.cat(
+        (
+            torch.zeros(1, device=device, dtype=torch.int32),
+            (current.clamp(max=512).int() + 1).cumsum(0, dtype=torch.int32),
+        )
+    )
+    pages_a = torch.empty(int(pointers[-1].item()), dtype=torch.int32, device=device)
+    pages_b = torch.empty_like(pages_a)
+    page_args = (owners, table)
+    a = select_bucketed(
+        chunk_views(dense.flatten(), ((0, rows, 0, 0, regions),), begin, end),
+        current,
+        512,
+        current.int(),
+        PagedPrefillMetadata(*page_args, pages_a, pointers, 64, 8),
+        True,
+    )
+    b = select_bucketed(
+        chunk_views(compact, layout, begin, end),
+        current,
+        512,
+        current.int(),
+        PagedPrefillMetadata(*page_args, pages_b, pointers, 64, 8),
+        True,
+    )
+    torch.testing.assert_close(a, b, atol=0, rtol=0)
+    torch.testing.assert_close(pages_a, pages_b, atol=0, rtol=0)

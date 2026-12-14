@@ -86,8 +86,114 @@ def test_decode_score_v2_interleaved(
         )
         return submit(call, actual_args, kwargs, backend, source_args)
 
+    monkeypatch.setattr(DirectScoresLaunch, "_native_score_op", staticmethod(lambda: None))
     monkeypatch.setattr(DirectScoresLaunch, "_submit", staticmethod(record))
     launch[grid](*args(actual), num_warps=4, enable_fp_fusion=False)
     assert seen == [("direct_mtp", (tile, expected_workers), warps, True)]
     for a, b in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("rows", [32, 64, 96, 128])
+@pytest.mark.parametrize("stride", [2048, 1179648])
+def test_decode_score_v2_native_matches_triton(monkeypatch, rows, stride):
+    import torch
+
+    from vllm_sail import _custom_ops
+    from vllm_sail.models.step5.ops.soft_fp8 import DirectScoresLaunch, _direct_scores
+
+    if _custom_ops.step5_dsa_decode_score_native_op() is None:
+        pytest.skip("step5_dsa_decode_score_native op is not compiled")
+
+    torch.manual_seed(29)
+    capacity, pages = 8192, 128
+    query = (torch.randn(rows, 1, 8, 256, device="cuda") / 8).to(torch.float8_e4m3fn)
+    weights = torch.randn(rows, 1, 8, device="cuda")
+    mean = torch.empty_strided(
+        (pages, 8, 256), (stride, 256, 1), dtype=torch.uint8, device="cuda"
+    )
+    mean.copy_(
+        query.view(torch.uint8)
+        .reshape(rows, 8, 256)
+        .repeat((pages + rows - 1) // rows, 1, 1)[:pages]
+    )
+    table = torch.arange(capacity // 8, device="cuda", dtype=torch.int32)
+    table = table.remainder(pages).repeat(rows // 4, 1)
+    table[::3, ::11] = -1
+    slots = torch.arange(rows, device="cuda")
+    slots[::7] = -1
+    slots[torch.arange(4, device="cuda") * 5] = -1
+    seq = torch.full((rows // 4,), 65536, device="cuda", dtype=torch.int32)
+    seq[1::3] = 1031
+    seq[-3:] = torch.tensor([1, 3, 4], dtype=seq.dtype, device=seq.device)
+
+    def outputs():
+        return (
+            torch.full((rows, capacity), 12345.0, device="cuda"),
+            torch.empty(rows, device="cuda", dtype=torch.bool),
+            *(torch.empty(rows, device="cuda", dtype=torch.int64) for _ in range(2)),
+            *(torch.empty(rows, device="cuda", dtype=torch.int32) for _ in range(2)),
+        )
+
+    def args(out):
+        return (
+            query,
+            weights,
+            mean,
+            table,
+            slots,
+            seq,
+            *out,
+            *query.stride()[:2],
+            *weights.stride()[:2],
+            table.shape[1],
+            table.stride(0),
+            slots.stride(0),
+            seq.stride(0),
+            pages,
+            8,
+            stride,
+            capacity,
+            capacity,
+            8,
+            128,
+            1,
+            1,
+            4,
+        )
+
+    expected, actual, graphed = outputs(), outputs(), outputs()
+    grid = (1, rows)
+    launch = DirectScoresLaunch(_direct_scores, _direct_scores, (0,))
+
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v0")
+    launch[grid](*args(expected), num_warps=4, enable_fp_fusion=False)
+
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v2")
+    seen = []
+    submit = DirectScoresLaunch._submit
+
+    def record(call, actual_args, kwargs, backend, source_args=None):
+        seen.append(backend)
+        return submit(call, actual_args, kwargs, backend, source_args)
+
+    monkeypatch.setattr(DirectScoresLaunch, "_submit", staticmethod(record))
+    launch[grid](*args(actual), num_warps=4, enable_fp_fusion=False)
+    assert seen == ["direct_mtp_native"]
+
+    # Metadata must be bit-exact; scores allow tiny FP32 summation associativity.
+    torch.testing.assert_close(actual[0], expected[0], atol=1e-4, rtol=1e-4)
+    for a, b in zip(actual[1:], expected[1:], strict=True):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+    # Verify CUDA Graph capture and replay.
+    g_args = args(graphed)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        launch[grid](*g_args, num_warps=4, enable_fp_fusion=False)
+    graphed[0].fill_(12345.0)
+    g.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(graphed[0], actual[0], atol=0, rtol=0)
+    for a, b in zip(graphed[1:], actual[1:], strict=True):
         torch.testing.assert_close(a, b, atol=0, rtol=0)

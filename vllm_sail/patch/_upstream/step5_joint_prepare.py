@@ -70,6 +70,7 @@ class Step5Attention:
                 key_cache,
                 value_cache,
                 decode_slots,
+                fuse_prepare=fuse_prepare,
             )
             if joint is not None:
                 (q, k, v), prepared_indexer = joint

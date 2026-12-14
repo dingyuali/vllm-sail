@@ -106,13 +106,8 @@ def test_decode_joint_matches_split(monkeypatch, rows, csa, half, fp32):
 
     monkeypatch.setattr(joint_qknorm_rope_cache, "joint_prepare", record)
     actual = upstream.qkv_indexer_norm_rope(*args, main_inputs=main, **extras)
-    if csa and rows < 16 and not fp32:
-        assert calls == []
-        torch.testing.assert_close(actual[3], expected[3], atol=1e-3, rtol=1.6e-2)
-        _assert_equivalent((*actual[:3], *actual[4:]), (*expected[:3], *expected[4:]))
-    else:
-        assert calls == [1]
-        _assert_equivalent(actual, expected)
+    assert calls == [1]
+    _assert_equivalent(actual, expected)
     _assert_equivalent(main[5:7], expected_cache)
     if state is not None:
         _assert_equivalent(
@@ -123,6 +118,10 @@ def test_decode_joint_matches_split(monkeypatch, rows, csa, half, fp32):
 @pytest.mark.parametrize(
     "rows,half,heads,main_rotary,fp8_kv",
     [
+        (8, False, 4, 64, False),
+        (128, False, 4, 64, False),
+        (32768, False, 4, 64, False),
+        (65537, False, 4, 64, False),
         (129, False, 4, 64, False),
         (256, False, 4, 192, False),
         (512, True, 4, 64, False),
@@ -183,25 +182,34 @@ def test_prefill_joint_model_entry(monkeypatch, rows, half, heads, main_rotary, 
     )
     k_scale = torch.tensor(0.6, device="cuda") if fp8_kv else None
     v_scale = torch.tensor(0.75, device="cuda") if fp8_kv else None
-    expected_main = _custom_ops.fused_qknorm_rope_cache(
-        qkv,
-        q_norm.weight,
-        k_norm.weight,
-        main_rope,
-        pos,
-        slots,
-        cache,
-        vc,
-        nq,
-        1,
-        192,
-        main_rotary,
-        eps,
-        1.0,
-        "fp8" if fp8_kv else "auto",
-        k_scale,
-        v_scale,
-    )[:2]
+    # Bound the split reference's launch grid for the multi-plane test.
+    main_chunks = [
+        _custom_ops.fused_qknorm_rope_cache(
+            qkv_chunk,
+            q_norm.weight,
+            k_norm.weight,
+            main_rope,
+            pos_chunk,
+            slots_chunk,
+            cache,
+            vc,
+            nq,
+            1,
+            192,
+            main_rotary,
+            eps,
+            1.0,
+            "fp8" if fp8_kv else "auto",
+            k_scale,
+            v_scale,
+        )[:2]
+        for qkv_chunk, pos_chunk, slots_chunk in zip(
+            qkv.split(65535), pos.split(65535), slots.split(65535), strict=True
+        )
+    ]
+    expected_main = tuple(
+        torch.cat(chunks) for chunks in zip(*main_chunks, strict=True)
+    )
     expected_index = indexer_norm_rope.indexer_norm_rope(
         q_in,
         k_in,

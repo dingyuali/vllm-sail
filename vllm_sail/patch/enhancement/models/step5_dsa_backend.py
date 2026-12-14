@@ -268,6 +268,13 @@ def _select_regions(
             paged_prefill=paged_prefill,
             sort=sort,
         )
+    from vllm_sail.models.step5.ops.prefill_score_buckets import (
+        BucketedScores,
+        select_bucketed,
+    )
+
+    if isinstance(scores, BucketedScores):
+        return select_bucketed(scores, current, topk, topk_lengths, paged_prefill, sort)
     backend = self._topk_backend
     if scores.shape[1] > topk and backend in ("auto", "deep_select"):
         if deep_select.can_use_deep_select(scores, topk):

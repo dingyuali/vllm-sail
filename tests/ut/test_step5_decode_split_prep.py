@@ -139,6 +139,14 @@ def test_eligible_decode_shape_splits():
     assert gate(*_args(dtypes))
 
 
+@pytest.mark.parametrize("tokens", [1, 4, 8, 12, 15, 16])
+def test_small_csa_bf16_weights_use_joint(tokens):
+    gate, dtypes = _load_gate()
+    args = list(_args(dtypes, tokens=tokens))
+    args[2] = _tensor(dtypes["bf16"], (tokens, 4))
+    assert gate(*args, joint=True)
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

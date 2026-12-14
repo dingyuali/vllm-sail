@@ -782,6 +782,91 @@ def grouped_paged_logits(
     )
     output = torch.empty(shape, dtype=torch.float32, device=query.device)
     if query.shape[0] and regions:
+        if (
+            unit_scales_h4
+            and groups == 1
+            and heads == 4
+            and tile == 32
+            and next_n in (1, 2)
+            and group_rows <= 32
+            and query.is_cuda
+            and tuple(torch.cuda.get_device_capability(query.device)) == (8, 9)
+            and query.dtype == torch.float8_e4m3fn
+            and weights.dtype == torch.float32
+            and packed.dtype == torch.uint8
+            and lengths.dtype == torch.int32
+            and spans.dtype == torch.int32
+            and query.dim() == 4
+            and query.shape[2] >= 4
+            and query.shape[3] == 256
+            and weights.shape[2] >= 4
+            and query.stride(3) == 1
+            and query.stride(2) == 256
+            and query.stride(0) >= 1024
+            and query.stride(0) % 16 == 0
+            and query.data_ptr() % 16 == 0
+            and weights.stride(2) == 1
+            and weights.stride(0) >= 4
+            and weights.stride(0) % 4 == 0
+            and weights.data_ptr() % 16 == 0
+            and packed.stride(0) == 8320
+            and packed.is_contiguous()
+            and packed.data_ptr() % 16 == 0
+            and lengths.stride(0) == 1
+            and spans.is_contiguous()
+            and pages > 0
+            and pages * 32 >= regions
+            and packed.shape[0] >= pages
+            and spans.shape[0] > 0
+        ):
+            from vllm_sail import _custom_ops
+
+            native_op = _custom_ops.step5_dsa_prefill_score_native_op()
+            if native_op is not None:
+                from vllm_sail import envs
+
+                def _launch_native():
+                    return _custom_ops.step5_dsa_prefill_score_native(
+                        query,
+                        packed,
+                        weights,
+                        lengths,
+                        spans,
+                        output,
+                        regions,
+                        pages,
+                        next_n,
+                    )
+
+                if envs.VLLM_SAIL_NVTX_PROFILE:
+                    from vllm_sail.profiling.step5_sparse import trace_call
+
+                    trace_call(
+                        "score",
+                        "step5_dsa_prefill_score_native",
+                        "compact_grouped_native",
+                        dict(
+                            query=query,
+                            packed=packed,
+                            weights=weights,
+                            lengths=lengths,
+                            spans=spans,
+                            output=output,
+                            regions=regions,
+                            pages=pages,
+                            heads=heads,
+                            next_n=next_n,
+                            groups=groups,
+                            group_rows=group_rows,
+                            tile=tile,
+                        ),
+                        _launch_native,
+                        scope="kernel",
+                        pd_type="prefill",
+                    )
+                else:
+                    _launch_native()
+                return output
         # Include padded rows and the final masked score tile in the bound.
         # Single-group unit-scale launches have no group-stride contribution.
         padded_rows = query.shape[0] + group_rows

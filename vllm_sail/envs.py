@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_STEP5_INDEXER_PER_TOKEN: bool = True
     VLLM_SAIL_STEP5_FUSE_DP_COORDINATION: bool = False
     VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS: int = 0
+    VLLM_SAIL_STEP5_DSA_PREFILL_BUCKETS: bool = False
     VLLM_SAIL_STEP5_DSA_SELECTOR_PPU: bool = False
     VLLM_SAIL_STEP5_DSA_SELECTOR_FUSED_SORT: bool = True
     VLLM_SAIL_STEP5_DSA_PREFILL_PPU: bool = False
@@ -117,6 +118,7 @@ if TYPE_CHECKING:
     VLLM_PPU_STEP5_INDEXER_PER_TOKEN: bool = True
     VLLM_PPU_STEP5_FUSE_DP_COORDINATION: bool = False
     VLLM_PPU_STEP5_STATIC_REDUNDANT_EXPERTS: int = 0
+    VLLM_PPU_STEP5_DSA_PREFILL_BUCKETS: bool = False
     VLLM_PPU_STEP5_DSA_SELECTOR_PPU: bool = False
     VLLM_PPU_STEP5_DSA_SELECTOR_FUSED_SORT: bool = True
     VLLM_PPU_STEP5_DSA_PREFILL_PPU: bool = False
@@ -349,6 +351,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         _choice("VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS", "0", ("0", "32"))()
     ),
     # per_row stays the default; the new selector is opt-in only.
+    "VLLM_SAIL_STEP5_DSA_PREFILL_BUCKETS": _bool(
+        "VLLM_SAIL_STEP5_DSA_PREFILL_BUCKETS", False
+    ),
     "VLLM_SAIL_STEP5_DSA_SELECTOR_PPU": _bool(
         "VLLM_SAIL_STEP5_DSA_SELECTOR_PPU", False
     ),

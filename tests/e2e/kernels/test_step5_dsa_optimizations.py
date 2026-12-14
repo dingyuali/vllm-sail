@@ -587,7 +587,13 @@ def test_direct_fp8_decode_schedule(monkeypatch, rows, capacity, mode):
     monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", mode)
     actual, actual_meta = launch(*args, num_sms=39, query_len=4)
     assert len(launches) == 1
-    assert launches[0][2] == "_direct_scores_resident"
+    if mode == "v2":
+        assert launches[0][2] in (
+            "step5_dsa_decode_score_native",
+            "_direct_scores_resident",
+        )
+    else:
+        assert launches[0][2] == "_direct_scores_resident"
     for name in ("active", "positions", "current", "lengths", "topk_lengths"):
         torch.testing.assert_close(
             getattr(actual_meta, name), getattr(expected_meta, name)
@@ -595,7 +601,10 @@ def test_direct_fp8_decode_schedule(monkeypatch, rows, capacity, mode):
     live = (
         torch.arange(capacity, device="cuda")[None, :] < expected_meta.lengths[:, None]
     )
-    torch.testing.assert_close(actual[live], expected[live], atol=0, rtol=0)
+    if launches[0][2] == "step5_dsa_decode_score_native":
+        torch.testing.assert_close(actual[live], expected[live], atol=1e-4, rtol=1e-4)
+    else:
+        torch.testing.assert_close(actual[live], expected[live], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("rows", [16, 32, 64])

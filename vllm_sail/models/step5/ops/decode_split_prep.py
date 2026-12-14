@@ -208,16 +208,13 @@ def _split_supported(
         ):
             return False
     if prefill:
-        if not 129 <= tokens <= 16384 or decode_cache is not None:
+        if tokens < 1 or decode_cache is not None:
             return False
         if tokens >= 1024 and not envs.VLLM_SAIL_STEP5_INDEXER_PER_TOKEN:
             return False
     else:
         if not 0 < tokens <= 128:
             return False
-        if joint and decode_cache is not None and weights.dtype == torch.bfloat16:
-            if tokens < 16:
-                return False
     if (
         q_dtype not in (None, main_qkv.dtype)
         or main_kh != 1

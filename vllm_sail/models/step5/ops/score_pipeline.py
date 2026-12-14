@@ -27,6 +27,7 @@ PACKED_REMOVE_WHEN = (
 
 
 _LAYER_ATTRIBUTE = "step5_sail_layer_score_plan"
+_BUCKET_BOUNDS = "step5_sail_score_bucket_bounds"
 _LAYER_CONTEXT = ContextVar("step5_layer_score", default=None)
 _LAYER_LOGGED = set()
 LAYER_REASON = (
@@ -221,7 +222,7 @@ def layer_contract(metadata, runtime, query, weights, groups, real_heads):
 class LayerScorePlan:
     """Step-local immutable metadata; never owns layer Q, packed K or scores."""
 
-    def __init__(self, runtime, starts, host, query, groups, mode):
+    def __init__(self, runtime, starts, host, query, groups, mode, bucket_bounds=None):
         import torch
 
         self.rows, self.groups, self.regions = starts[-1], groups, runtime[2]
@@ -264,6 +265,7 @@ class LayerScorePlan:
         self.lengths = lengths[0] if len(lengths) == 1 else torch.cat(lengths)
         self.spans = self.table = None
         self.chunks = tuple((begin, end) for begin, end, _ in host)
+        self.buckets = ()
         if self.compact:
             host = packed_spans(
                 starts, [b - a for a, b in self.chunks], self.group_rows
@@ -273,6 +275,10 @@ class LayerScorePlan:
                 for begin, _, spans in host
                 for first, count, owner in spans
             ]
+            if self.unit_scales_h4 and bucket_bounds is not None:
+                from .prefill_score_buckets import bucket_layout
+
+                self.buckets = bucket_layout(starts, bucket_bounds, flat, self.regions)
             self.spans = (
                 torch.tensor(flat, dtype=torch.int32)
                 .reshape(-1, 3)
@@ -404,6 +410,43 @@ class LayerScoreContext:
             _STATS["layer_packs"] += 1
         return self.packed
 
+    def _bucket_scores(self, plan, packed, pages):
+        if not plan.buckets or self.impl.sparse_topk != 512:
+            return None
+        if self.adapter._topk_backend not in ("auto", "deep_select"):
+            return None
+
+        import torch
+
+        from vllm_sail import _custom_ops
+        from vllm_sail.utils.deep_select import is_deep_select_available
+
+        query, weights = self.query[:plan.rows], self.weights[:plan.rows]
+        if (
+            query.stride(0) < 1024
+            or query.stride(0) % 16
+            or query.data_ptr() % 16
+            or weights.stride(0) < 4
+            or weights.stride(0) % 4
+            or weights.stride(2) != 1
+            or weights.data_ptr() % 16
+            or packed.data_ptr() % 16
+            or plan.lengths.stride(0) != 1
+            or not is_deep_select_available()
+        ):
+            return None
+        op = _custom_ops.step5_dsa_prefill_score_bucketed_op()
+        if op is None:
+            return None
+        total = sum((end - first) * pitch for first, end, _, _, pitch in plan.buckets)
+        output = torch.empty(total, device=query.device, dtype=torch.float32)
+        op(
+            query, packed, weights, plan.lengths, plan.spans, output, plan.regions,
+            pages, plan.next_n, [value for bucket in plan.buckets for value in bucket],
+        )
+        _STATS["layer_bucketed_launches"] += 1
+        return output
+
     def logits(
         self,
         adapter,
@@ -498,8 +541,13 @@ class LayerScoreContext:
             )
             plan = getattr(self.metadata, _LAYER_ATTRIBUTE, None)
             if plan is None or plan.key != key:
+                bounds = getattr(self.metadata, _BUCKET_BOUNDS, None)
+                bucket_bounds = (
+                    bounds[1] if bounds is not None and bounds[0] is runtime[1] else None
+                )
                 plan = LayerScorePlan(
-                    runtime, *self.contract, self.query, self.groups, self.mode
+                    runtime, *self.contract, self.query, self.groups, self.mode,
+                    bucket_bounds,
                 )
                 setattr(self.metadata, _LAYER_ATTRIBUTE, plan)
                 _STATS["layer_plans"] += 1
@@ -513,6 +561,10 @@ class LayerScoreContext:
                 from vllm_sail.models.step5.ops.soft_fp8 import paged_mqa_logits_sm90
 
             rows, heads = plan.rows, plan.heads
+            self.scores = self._bucket_scores(plan, packed, pages)
+            if self.scores is not None:
+                _STATS["layer_launches"] += 1
+                return self._take_chunk(begin, end)
             if plan.compact:
                 self.scores = grouped_paged_logits(
                     self.query[:rows],
@@ -552,8 +604,15 @@ class LayerScoreContext:
                 ).view(self.groups, rows, regions)
                 _STATS["layer_resident_launches"] += 1
             _STATS["layer_launches"] += 1
+        return self._take_chunk(begin, end)
+
+    def _take_chunk(self, begin, end):
         self.cursor += 1
         _STATS["layer_slices"] += 1
+        if self.scores.ndim == 1:
+            from .prefill_score_buckets import chunk_views
+
+            return chunk_views(self.scores, self.plan.buckets, begin, end)
         return self.scores[self.group, begin:end]
 
     def release(self):
@@ -956,6 +1015,13 @@ def wrap_packed_plan(original, platform):
     @functools.wraps(original, updated=())
     def planned(self, attn_metadata, n, lengths, layout, positions=None):
         runtime = original(self, attn_metadata, n, lengths, layout, positions)
+        if platform.is_ppu() and runtime is not None and runtime[2] == 8192:
+            from vllm_sail import envs
+
+            if envs.VLLM_SAIL_STEP5_DSA_PREFILL_BUCKETS:
+                # These are the same host lengths (or conservative upper
+                # bounds) that the upstream planner used to build positions.
+                setattr(attn_metadata, _BUCKET_BOUNDS, (runtime[1], tuple(lengths)))
         if _LAYER_CONTEXT.get() is not None:
             return runtime
         # Production outer-forward admission is lazy: do not upload a legacy
