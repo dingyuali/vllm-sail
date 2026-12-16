@@ -127,6 +127,8 @@ __device__ __forceinline__ int64_t compute_live_end(bool act, int64_t seq, int q
   return end_reg < capacity ? end_reg : capacity;
 }
 
+template <bool Wide, bool FastDivide = false, bool PowerOfTwo = false,
+          bool EvenPages = false>
 __global__ __launch_bounds__(kThreads) void step5_dsa_decode_score_native_kernel(
     const uint8_t* __restrict__ q_ptr,
     const float* __restrict__ w_ptr,
@@ -150,7 +152,10 @@ __global__ __launch_bounds__(kThreads) void step5_dsa_decode_score_native_kernel
     int64_t mean_block,
     int64_t capacity,
     int64_t score_row,
-    int num_reqs) {
+    int num_reqs,
+    unsigned pages_per_block,
+    int page_shift,
+    unsigned page_multiplier) {
 #if __HGGC_ARCH__ >= 150
   // 16 KB SMEM (occ = 16 CTAs/SM): [kWarps][2 stages][2 pages][2 cubes][8 rows][64 b16].
   // Staged[0][0..1] temporarily holds 8 KB Q at startup before Q is loaded into registers.
@@ -267,21 +272,55 @@ __global__ __launch_bounds__(kThreads) void step5_dsa_decode_score_native_kernel
   const int32_t* table_row_ptr = table_ptr + static_cast<int64_t>(req) * table_row;
 
   auto issue_pair = [&](int64_t pair_idx, int stage) {
+    unsigned const first_page = static_cast<unsigned>(pair_idx * 2);
+    unsigned first_block = first_page;
+    unsigned first_within = 0;
+    if constexpr (PowerOfTwo) {
+      first_block = first_page >> page_shift;
+      first_within = first_page & (pages_per_block - 1);
+    } else if constexpr (FastDivide) {
+      first_block = (first_page * page_multiplier) >> page_shift;
+      first_within = first_page - first_block * pages_per_block;
+    }
+    int first_phys = -1;
+    if constexpr (FastDivide || PowerOfTwo) {
+      if (first_block < table_cols && int64_t(first_page) * kRegionsPerPage < capacity) {
+        first_phys = __builtin_ppu_to_uniform_b32(table_row_ptr[first_block]);
+      }
+    }
 #pragma unroll
     for (int pi = 0; pi < 2; ++pi) {
-      int64_t const lp = pair_idx * 2 + pi;
-      int64_t const reg_base = lp * kRegionsPerPage;
-      int const phys =
-          (lp < table_cols && reg_base < capacity)
-              ? __builtin_ppu_to_uniform_b32(table_row_ptr[lp])
-              : -1;
+      unsigned const page = first_page + pi;
+      unsigned block = page;
+      unsigned within = 0;
+      bool crosses = false;
+      if constexpr (FastDivide || PowerOfTwo) {
+        crosses = !(PowerOfTwo || EvenPages) && pi && first_within + 1 == pages_per_block;
+        block = first_block + crosses;
+        within = crosses ? 0 : first_within + pi;
+      } else if constexpr (Wide) {
+        block = page_shift >= 0 ? page >> page_shift : page / pages_per_block;
+        within = page - block * pages_per_block;
+      }
+      int64_t const reg_base = int64_t(page) * kRegionsPerPage;
+      int phys = -1;
+      if constexpr (FastDivide || PowerOfTwo) {
+        if (reg_base < capacity) {
+          phys = crosses ? (block < table_cols
+              ? __builtin_ppu_to_uniform_b32(table_row_ptr[block]) : -1)
+              : first_phys;
+        }
+      } else if (block < table_cols && reg_base < capacity) {
+        phys = __builtin_ppu_to_uniform_b32(table_row_ptr[block]);
+      }
       bool const valid = (phys >= 0 && static_cast<int64_t>(phys) < cache_pages);
       int64_t const rem = capacity - reg_base;
       int const valid_rows =
           valid ? (rem < kRegionsPerPage ? static_cast<int>(rem) : kRegionsPerPage)
                 : 0;
       int const start_row = valid ? 0 : kRegionsPerPage;
-      const uint8_t* src = mean_ptr + (valid ? static_cast<int64_t>(phys) * mean_block : 0);
+      const uint8_t* src = mean_ptr + (valid ? static_cast<int64_t>(phys) * mean_block
+                                                 + static_cast<int64_t>(within) * kRegionsPerPage * 256 : 0);
       aiu_load_8x256_swzl(&staged[warp][stage][pi][0][0][0], src, valid_rows, start_row);
     }
     aiu_commit();
@@ -375,7 +414,8 @@ __global__ __launch_bounds__(kThreads) void step5_dsa_decode_score_native_kernel
   (void)current_ptr; (void)lengths_ptr; (void)topk_lengths_ptr; (void)q_token;
   (void)w_token; (void)table_cols; (void)table_row; (void)slot_stride;
   (void)seq_stride; (void)cache_pages; (void)mean_block; (void)capacity;
-  (void)score_row; (void)num_reqs;
+  (void)score_row; (void)num_reqs; (void)pages_per_block; (void)page_shift;
+  (void)page_multiplier;
   __builtin_trap();
 #endif
 }
@@ -440,9 +480,11 @@ void step5_dsa_decode_score_native(
   TORCH_CHECK(w.dim() == 3 && w.size(0) == q.size(0) && w.size(1) == 1 &&
                   w.size(2) == 8 && w.stride(2) == 1,
               "w must have shape [M, 1, 8] with stride(2) == 1");
-  TORCH_CHECK(mean.dim() == 3 && mean.size(1) == 8 && mean.size(2) == 256 &&
+  TORCH_CHECK(mean.dim() == 3 && mean.size(1) >= 8 && mean.size(1) % 8 == 0 &&
+                  mean.size(1) <= std::numeric_limits<int>::max() &&
+                  mean.size(2) == 256 &&
                   mean.stride(1) == 256 && mean.stride(2) == 1,
-              "mean must have shape [pages, 8, 256] with inner strides (256, 1)");
+              "mean must have shape [blocks, multiple_of_8, 256] with inner strides (256, 1)");
   TORCH_CHECK(scores.dim() == 2 && scores.size(0) >= q.size(0) &&
                   scores.stride(1) == 1,
               "scores must be 2D with stride(1) == 1");
@@ -452,7 +494,8 @@ void step5_dsa_decode_score_native(
               "metadata output tensors must be contiguous");
   TORCH_CHECK(q.size(0) > 0 && q.size(0) % query_len == 0,
               "M must be positive and divisible by query_len");
-  TORCH_CHECK(capacity > 0, "capacity must be positive");
+  TORCH_CHECK(capacity > 0 && capacity <= std::numeric_limits<int32_t>::max(),
+              "capacity must be a positive int32");
 
   auto const* q_ptr = static_cast<const uint8_t*>(q.data_ptr());
   auto const* mean_ptr = mean.data_ptr<uint8_t>();
@@ -464,19 +507,43 @@ void step5_dsa_decode_score_native(
               "mean base and mean_block must be 16-byte aligned for AIU");
 
   int64_t const num_reqs = q.size(0) / query_len;
-  // Exact 39-SM wave-aligned grid (390 CTAs = 10 CTAs/SM for 2-warp CTAs,
-  // capped by capacity so small histories don't launch idle CTAs).
+  // Dense wide pages at 32 requests benefit from a full 16-CTA wave on M890.
+  // Other layouts use the original 10-CTA wave.
+  bool const dense_wide = num_reqs == 32 && prop->multiProcessorCount == 39 &&
+      capacity >= 8192 && capacity <= 131072 && mean.size(1) > 8 && mean.size(1) <= 128 &&
+      mean_block <= mean.size(1) * 512;
+  int64_t const grid_cap = dense_wide ? 624 : 390;
   int64_t const max_ctas_cap =
       num_reqs * std::max<int64_t>(1, (capacity + 31) / 32);
   int64_t const grid_x =
-      std::max<int64_t>(num_reqs, std::min<int64_t>(390, max_ctas_cap));
+      std::max<int64_t>(num_reqs, std::min(grid_cap, max_ctas_cap));
   TORCH_CHECK(grid_x <= std::numeric_limits<int>::max() &&
                   num_reqs <= std::numeric_limits<int>::max(),
               "grid exceeds int32");
 
   c10::cuda::CUDAGuard guard(q.device());
   auto stream = get_current_cuda_stream(q.get_device());
-  score_native_detail::step5_dsa_decode_score_native_kernel<<<
+  unsigned const pages_per_block = mean.size(1) / score_native_detail::kRegionsPerPage;
+  int page_shift = (pages_per_block & (pages_per_block - 1)) == 0
+      ? __builtin_ctz(pages_per_block) : -1;
+  unsigned page_multiplier = 1;
+  // The rounded write prefix has at most 16384 logical AIU pages. For d <= 16,
+  // page * (multiplier * d - scale) < scale for the selected shift, so the
+  // reciprocal produces the exact quotient. The product fits in uint32.
+  if (page_shift < 0 && capacity <= 131072 && pages_per_block <= 16) {
+    page_shift = capacity <= 16384 ? 15 : 18;
+    page_multiplier = ((1u << page_shift) + pages_per_block - 1) / pages_per_block;
+  }
+  auto kernel = pages_per_block == 1
+      ? score_native_detail::step5_dsa_decode_score_native_kernel<false>
+      : page_multiplier != 1
+      ? (pages_per_block % 2 == 0
+           ? score_native_detail::step5_dsa_decode_score_native_kernel<true, true, false, true>
+           : score_native_detail::step5_dsa_decode_score_native_kernel<true, true>)
+      : page_shift < 0
+      ? score_native_detail::step5_dsa_decode_score_native_kernel<true>
+      : score_native_detail::step5_dsa_decode_score_native_kernel<true, false, true>;
+  kernel<<<
       dim3(static_cast<unsigned>(grid_x)),
       dim3(score_native_detail::kThreads), 0, stream>>>(
       q_ptr,
@@ -501,7 +568,10 @@ void step5_dsa_decode_score_native(
       mean_block,
       capacity,
       score_row,
-      static_cast<int>(num_reqs));
+      static_cast<int>(num_reqs),
+      pages_per_block,
+      page_shift,
+      page_multiplier);
   step5_runtime::check(hggcGetLastError());
 }
 

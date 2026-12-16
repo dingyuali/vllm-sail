@@ -19,8 +19,8 @@ This module switches the storage:
   prefill scorers; its ``__init__`` (``step5_dsa_backend``) selects the
   FP16-aware Triton scorer.
 
-With the switch unset every wrapper calls upstream unchanged; the page-copy
-helpers reduce to upstream's byte arithmetic.
+The page-copy helpers use upstream's byte arithmetic for E4M3. FP8 decode on
+M890 also uses direct summary scoring for wider cache blocks.
 """
 
 from __future__ import annotations
@@ -31,14 +31,13 @@ import functools
 import torch
 from vllm.models.step5.nvidia import flashinfer_sparse as _sparse
 from vllm.models.step5.nvidia.flashinfer_sparse import Step5FlashInferSparse
-from vllm.models.step5.nvidia.ops import (
-    indexer_norm_rope as _indexer,
-    qkv_indexer_norm_rope as _joint,
-    sparse_indexer as _pack,
-)
+from vllm.models.step5.nvidia.ops import indexer_norm_rope as _indexer
+from vllm.models.step5.nvidia.ops import qkv_indexer_norm_rope as _joint
+from vllm.models.step5.nvidia.ops import sparse_indexer as _pack
 from vllm.models.step5.nvidia.sparse_summary_cache import (
     Step5SparseSummaryCacheLayer,
 )
+from vllm.platforms import current_platform
 
 from vllm_sail.models.step5.ops import decode_split_prep, score_pipeline, soft_fp8
 from vllm_sail.patch.bodies import bind_body
@@ -51,6 +50,7 @@ _REASON = (
     "using FP16 dot products with FP32 accumulation; the main attention KV cache "
     "quantization is unchanged. "
     "Upstream only supports E4M3 storage. "
+    "FP8 decode on M890 uses direct summary scoring for wide cache blocks. "
     "The joint launcher also consults the decode split gated by "
     "VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV: at verification sizes the separate "
     "PPU QK-norm/RoPE/KV and slot-first indexer kernels run instead, with the "
@@ -636,6 +636,33 @@ def _decode_logits(
     row_groups=1,
     query_len=1,
 ):
+    if (
+        query.dtype == torch.float8_e4m3fn
+        and mean.ndim == 3
+        and mean.shape[1] > 8
+        and mean.shape[1] % 8 == 0
+        and query.shape[0] > 0
+        and query.shape[1:] == (row_groups, 8, 256)
+        and query.stride(2) == 256
+        and query.stride(3) == 1
+        and weights.shape == query.shape[:3]
+        and weights.dtype == torch.float32
+        and weights.stride(2) == 1
+        and mean.shape[2] == 256
+        and mean.dtype == torch.uint8
+        and mean.stride(1) == 256
+        and mean.stride(2) == 1
+        and table.stride(1) == 1
+        and regions > 0
+        and current_platform.is_ppu()
+        and current_platform.has_device_capability(89)
+    ):
+        # The FP8 scorer already indexes by the actual summaries per block.
+        # Reuse the adapter's module alias so the existing decode modes apply.
+        return _sparse.decode_summary_scores(
+            query, weights, mean, table, slots, seq_lens, regions,
+            num_sms=self._num_sms, row_groups=row_groups, query_len=query_len,
+        )
     if query.dtype != torch.float16:
         return _upstream_decode_logits(
             self, query, weights, mean, table, regions, slots, seq_lens,

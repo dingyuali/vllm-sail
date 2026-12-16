@@ -6,6 +6,85 @@ import pytest
 pytestmark = [pytest.mark.ppu, pytest.mark.cap89]
 
 
+@pytest.mark.parametrize(("query_len", "mode"), [(1, "v0"), (4, "v0"), (4, "v2")])
+@pytest.mark.parametrize(
+    ("block_size", "history"),
+    [(block, 8193) for block in (128, 192, 256, 320, 384, 448, 512, 896, 960, 1024)]
+    + [(block, 32767) for block in (192, 320, 448, 704, 960)]
+    + [(block, 131071) for block in (192, 448, 960, 1024)],
+)
+def test_decode_adapter_reads_wide_summary_blocks(
+    monkeypatch, query_len, mode, block_size, history
+):
+    import torch
+    from vllm.models.step5.nvidia.flashinfer_sparse import Step5FlashInferSparse
+
+    from vllm_sail import _custom_ops
+    from vllm_sail.models.step5.ops.soft_fp8 import DirectScoresLaunch
+    from vllm_sail.patch.enhancement.models.step5_indexer_fp16 import _decode_logits
+
+    native = _custom_ops.step5_dsa_decode_score_native_op()
+    if mode == "v2" and getattr(native, "wide", None) is None:
+        pytest.skip("wide Step5 native decode scorer is not compiled")
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", mode)
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORES", "v0")
+    torch.manual_seed(127)
+    tokens = 32 if query_len == 1 else 16
+    if mode == "v2" and block_size in (320, 960):
+        tokens = 128
+    q = (torch.randn(tokens, 1, 8, 256, device="cuda") / 8).to(torch.float8_e4m3fn)
+    weights = torch.randn(tokens, 1, 8, device="cuda")
+    values = (torch.randn(history, 256, device="cuda") / 8).to(torch.float8_e4m3fn)
+    slots = torch.arange(tokens, device="cuda")
+    slots[::7] = -1
+    seq_lens = torch.linspace(61, history * 8, tokens // query_len, device="cuda").to(
+        torch.int32
+    )
+    adapter = Step5FlashInferSparse.__new__(Step5FlashInferSparse)
+    adapter._num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    calls = []
+    worker_counts = []
+    submit = DirectScoresLaunch._submit
+
+    def record(call, args, kwargs, backend, source_args=None):
+        calls.append(backend)
+        worker_counts.append((args if source_args is None else source_args)[27])
+        return submit(call, args, kwargs, backend, source_args)
+
+    monkeypatch.setattr(DirectScoresLaunch, "_submit", staticmethod(record))
+
+    def scores(summaries):
+        blocks = (history + summaries - 1) // summaries
+        mean = torch.empty(blocks, summaries + 1, 256, device="cuda", dtype=torch.uint8)
+        mean = mean[:, :summaries]
+        logical = torch.zeros(blocks * summaries, 256, device="cuda", dtype=torch.uint8)
+        logical[:history].copy_(values.view(torch.uint8))
+        mean.copy_(logical.view_as(mean).flip(0))
+        table = torch.arange(blocks - 1, -1, -1, device="cuda", dtype=torch.int32)
+        return _decode_logits(
+            adapter,
+            q,
+            weights,
+            mean,
+            table.expand(seq_lens.numel(), -1),
+            history,
+            slots,
+            seq_lens,
+            query_len=query_len,
+        )
+
+    expected, meta64 = scores(8)
+    actual, wide = scores(block_size // 8)
+    if mode == "v2":
+        assert calls == ["direct_mtp_native", "direct_mtp_native"]
+    elif query_len == 1 and 64 < 2 * adapter._num_sms <= 96:
+        assert worker_counts == [3, 4]
+    for name in ("active", "positions", "current", "lengths", "topk_lengths"):
+        torch.testing.assert_close(getattr(wide, name), getattr(meta64, name))
+    written = torch.arange(history, device="cuda") < wide.lengths[:, None]
+    torch.testing.assert_close(actual[written], expected[written], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     ("rows", "workers", "tile", "expected_workers", "warps"),
     [(64, 2, 64, 4, 2), (96, 1, 64, 2, 2), (128, 1, 128, 1, 4)],
@@ -86,7 +165,9 @@ def test_decode_score_v2_interleaved(
         )
         return submit(call, actual_args, kwargs, backend, source_args)
 
-    monkeypatch.setattr(DirectScoresLaunch, "_native_score_op", staticmethod(lambda: None))
+    monkeypatch.setattr(
+        DirectScoresLaunch, "_native_score_op", staticmethod(lambda: None)
+    )
     monkeypatch.setattr(DirectScoresLaunch, "_submit", staticmethod(record))
     launch[grid](*args(actual), num_warps=4, enable_fp_fusion=False)
     assert seen == [("direct_mtp", (tile, expected_workers), warps, True)]

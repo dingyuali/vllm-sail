@@ -56,6 +56,7 @@ struct PrepareParams {
   int64_t token_stride;
   int64_t table_stride;
   int region_shift;
+  unsigned regions_per_page;
   int page_count;
   int table_width;
   int requests;
@@ -66,16 +67,17 @@ struct PrepareParams {
     if (id < 0 || id > pos / kRegionTokens) return 0;
     int64_t const request = row / rows_per_request;
     if (request < 0 || request >= requests || id > INT_MAX / 8) return 0;
-    int64_t const logical_page = id >> region_shift;
-    if (logical_page >= table_width) return 0;
+    unsigned const region = static_cast<unsigned>(id);
+    unsigned const logical_page = region_shift >= 0
+        ? region >> region_shift : region / regions_per_page;
+    if (logical_page >= static_cast<unsigned>(table_width)) return 0;
     int const page = table[request * table_stride + logical_page];
     if (unsigned(page) >= unsigned(page_count)) return 0;
-    int const physical =
-        (page << region_shift) | (int(id) & ((1 << region_shift) - 1));
-    int64_t const kv_off =
-        int64_t(unsigned(physical) >> region_shift) * block_stride +
-        int64_t(unsigned(physical) & ((1u << region_shift) - 1)) *
-            kRegionTokens * token_stride;
+    unsigned const within = region_shift >= 0
+        ? region & (regions_per_page - 1)
+        : region - logical_page * regions_per_page;
+    int64_t const kv_off = int64_t(page) * block_stride +
+                          int64_t(within) * kRegionTokens * token_stride;
     int64_t const visible =
         min(int64_t(kRegionTokens), int64_t(pos) - id * kRegionTokens + 1);
     return ((kv_off >> 6) << 4) | visible;
@@ -297,6 +299,7 @@ __device__ __forceinline__ void streaming_select_fallback(
   for (int round = 0; round < 4; ++round) {
     int const shift = 24 - round * 8;
     bool const privatize = (round == 0) || (sh.threshold_bin_count > 512);
+    int const prior_remain = sh.remain;
 
     if (privatize) {
       for (int b = tid; b < kGroups * 256; b += kThreads) sh.hist[b] = 0;
@@ -355,7 +358,8 @@ __device__ __forceinline__ void streaming_select_fallback(
           warp_sum32((lane > warp && lane < 8) ? sh.warp_sum[lane] : 0);
       int const inc_suffix = suffix + higher_warps;
       int const exc_suffix = inc_suffix - bin_count;
-      int const rem = sh.remain;
+      // The winning bin publishes sh.remain for the next radix round.
+      int const rem = round == 0 ? sh.target_valid : prior_remain;
       if (exc_suffix < rem && inc_suffix >= rem) {
         sh.prefix_value = pval | (uint32_t(tid) << shift);
         sh.prefix_mask = pmask | (0xffu << shift);
@@ -412,6 +416,10 @@ __device__ __forceinline__ void streaming_select_fallback(
       }
       __syncthreads();
 
+      // Snapshot the chunk bases before the shared scan barrier. The final
+      // thread updates the shared bases while other warps emit this chunk.
+      int const out_base = sh.out_base;
+      int const eq_base = sh.eq_base;
       // 4-warp exclusive sum over 128 words (tid < 128).
       if (tid < kChunkWords) {
         unsigned const above = (tid < nwords) ? above_bm[tid] : 0u;
@@ -436,8 +444,6 @@ __device__ __forceinline__ void streaming_select_fallback(
         int const prev_packed =
             warp_sum32((lane < warp && lane < 4) ? sh.warp_sum[lane] : 0);
         int const offset = prev_packed + sh.hist[256 + tid];
-        int const out_base = sh.out_base;
-        int const eq_base = sh.eq_base;
         int const eq_before = eq_base + (offset & 65535);
         int const eq_rem_before =
             max(0, min(eq_before, need) - min(eq_base, need));
@@ -690,7 +696,8 @@ void step5_dsa_decode_fused_select_kernel(
   if (sh.target_valid > 0 && sh.target_valid < sh.valid_total) {
 #pragma unroll
     for (int r = 1; r <= 2; ++r) {
-      if (sh.remain == 0 || sh.threshold_bin_count <= kDirectRankMax) break;
+      int const rem = sh.remain;
+      if (rem == 0 || sh.threshold_bin_count <= kDirectRankMax) break;
       constexpr int kRBins = kR1Bins;  // 1024 for both R1 and R2
       int const shift = (r == 1) ? kR1Shift : 0;
       uint32_t const mask = (r == 1) ? kR1Mask : kR2Mask;
@@ -743,7 +750,6 @@ void step5_dsa_decode_fused_select_kernel(
       int const wv = (lane < kWarpsPerBlock) ? sh.warp_sum[lane] : 0;
       int const higher_w =
           warp_sum32((lane > warp && lane < kWarpsPerBlock) ? wv : 0);
-      int const rem = sh.remain;
       int const hi = suf + higher_w;
       int const lo = hi - sum_b;
       if (lo < rem && hi >= rem) {
@@ -1116,8 +1122,16 @@ void step5_dsa_decode_select_and_prepare(
   at::assert_no_overlap(packed_output, scores);
   at::assert_no_overlap(packed_output, query_current);
 
-  int const block = static_cast<int>(kv_cache.size(2));
-  int const shift = block == 16 ? 1 : block == 32 ? 2 : block == 64 ? 3 : 4;
+  TORCH_CHECK(kv_cache.dim() == 4,
+              "kv_cache must have shape [pages, groups, block, 384]");
+  TORCH_CHECK(block_table.size(1) <= INT_MAX, "block table is too wide");
+  int64_t const block = kv_cache.size(2);
+  TORCH_CHECK(block == 16 || block == 32 ||
+                  (block >= 64 && block <= INT_MAX && block % 64 == 0),
+              "unsupported KV block size");
+  unsigned const regions_per_page = block / kRegionTokens;
+  int const shift = (regions_per_page & (regions_per_page - 1)) == 0
+      ? __builtin_ctz(regions_per_page) : -1;
   PrepareParams prep{};
   prep.table = block_table.data_ptr<int32_t>();
   prep.positions = positions.data_ptr<int64_t>();
@@ -1126,6 +1140,7 @@ void step5_dsa_decode_select_and_prepare(
   prep.token_stride = kv_cache.stride(2);
   prep.table_stride = block_table.stride(0);
   prep.region_shift = shift;
+  prep.regions_per_page = regions_per_page;
   prep.page_count = static_cast<int>(kv_cache.size(0));
   prep.table_width = static_cast<int>(block_table.size(1));
   prep.requests = static_cast<int>(block_table.size(0));

@@ -31,6 +31,8 @@ def compiled_op(kind):
 
     if kind == "prefill_fp8":
         return _custom_ops.step5_dsa_fp8_prefill_op()
+    if kind == "decode_wide":
+        return getattr(_custom_ops.step5_dsa_native_op("decode"), "wide", None)
     return _custom_ops.step5_dsa_native_op(kind)
 
 
@@ -175,12 +177,10 @@ def prefill_op_kind(device):
     )
 
 
-def decode_op_kind(device):
-    return (
-        "decode_sm80"
-        if tuple(torch.cuda.get_device_capability(device)) == (8, 0)
-        else "decode"
-    )
+def decode_op_kind(device, block=0):
+    if tuple(torch.cuda.get_device_capability(device)) == (8, 0):
+        return "decode_sm80"
+    return "decode_wide" if block > 128 else "decode"
 
 
 def prefill_dispatch_kind(device, fp8):
@@ -221,7 +221,7 @@ def candidate_reason(shape, dtype, device, block, width, scale):
         or shape[1] not in (8, 16)
         or shape[2] != 192
         or shape[0] * shape[1] * 32 > _INT_MAX
-        or block not in (16, 32, 64, 128)
+        or (block not in (16, 32) and (block < 64 or block % 64 != 0))
         or not 1 <= width <= 513
     ):
         return "geometry"
@@ -243,6 +243,9 @@ def candidate_reason(shape, dtype, device, block, width, scale):
 
         if envs.VLLM_SAIL_STEP5_DSA_PREFILL_FP8:
             kind = prefill_dispatch_kind(device, True)
+    # The FP8 staging kernel addresses physical pages with their actual size.
+    if block not in (16, 32, 64, 128) and kind != "prefill_fp8":
+        return "geometry"
     return "missing_op" if compiled_op(kind) is None else None
 
 
@@ -328,6 +331,7 @@ def reference_reason(
     width=None,
     prefill=False,
     allow_fp8_cache=False,
+    allow_wide_blocks=False,
 ):
     """Mirror _supports_inputs/supports_paged_attention of 20261110/ppu_sparse.py.
 
@@ -353,11 +357,15 @@ def reference_reason(
     rows, heads, dim = q.shape
     if dim != 192 or heads not in (8, 16) or out.shape != q.shape:
         return "head_output_shape"
+    block = cache.shape[2]
     if (
         cache.shape[0] < 1
         or cache.shape[1] < 1
         or cache.shape[3] != 384
-        or cache.shape[2] not in (16, 32, 64, 128)
+        or (
+            block not in (16, 32, 64, 128)
+            and not (allow_wide_blocks and block >= 64 and block % 64 == 0)
+        )
     ):
         return "cache_shape"
     if regions is not None:
@@ -394,6 +402,7 @@ def common_reason(
     width=None,
     prefill=False,
     allow_fp8_cache=False,
+    allow_wide_blocks=False,
 ):
     """Rejection model: reference admission contract + normalized positions +
     current kernel safety checks.
@@ -407,6 +416,7 @@ def common_reason(
         width=width,
         prefill=prefill,
         allow_fp8_cache=allow_fp8_cache,
+        allow_wide_blocks=allow_wide_blocks,
     )
     if reason:
         return reason
@@ -477,6 +487,7 @@ def prefill_reason(
     *,
     width=None,
     allow_fp8_cache=False,
+    allow_wide_blocks=False,
 ):
     reason = common_reason(
         q,
@@ -489,6 +500,7 @@ def prefill_reason(
         width=width,
         prefill=True,
         allow_fp8_cache=allow_fp8_cache,
+        allow_wide_blocks=allow_wide_blocks,
     )
     if reason:
         return reason
@@ -553,11 +565,23 @@ def decode_reason(
     v_scale=None,
 ):
     fp8_cache = getattr(cache, "dtype", None) in _fp8_cache_dtypes()
-    allow_fp8 = False
-    if fp8_cache and device_reason(q.device) is None:
-        allow_fp8 = decode_op_kind(q.device) != "decode_sm80"
+    wide_cache = cache.ndim == 4 and cache.shape[2] > 128
+    allow_modern = False
+    if fp8_cache or wide_cache:
+        reason = device_reason(q.device)
+        if reason is not None:
+            return reason
+        allow_modern = decode_op_kind(q.device) == "decode"
     reason = common_reason(
-        q, cache, regions, table, pos, out, scale, allow_fp8_cache=allow_fp8
+        q,
+        cache,
+        regions,
+        table,
+        pos,
+        out,
+        scale,
+        allow_fp8_cache=fp8_cache and allow_modern,
+        allow_wide_blocks=wide_cache and allow_modern,
     )
     if reason:
         return reason
@@ -743,6 +767,7 @@ class NativePrefill:
             self.scale,
             width=self.region_count,
             prefill=True,
+            allow_wide_blocks=self.dispatches_fp8,
             **fp8_kw,
         )
         if reason:
@@ -778,6 +803,7 @@ class NativePrefill:
             self.scale,
             self.query_tile,
             width=self.region_count,
+            allow_wide_blocks=self.dispatches_fp8,
             **fp8_kw,
         )
         if reason:
@@ -851,6 +877,7 @@ class NativePrefill:
                 output[start:end],
                 self.scale,
                 prefill=True,
+                allow_wide_blocks=self.dispatches_fp8,
                 **fp8_kw,
             )
             if reason:
@@ -934,6 +961,7 @@ class NativePrefill:
                 logical,
                 self.scale,
                 self.query_tile,
+                allow_wide_blocks=self.dispatches_fp8,
                 **fp8_kw,
             )
             if reason:
@@ -1026,17 +1054,30 @@ def fp8_prefill_request(
     """Run FP8 prefill for one request, reading paged FP8 KV directly when eligible."""
     from vllm_sail import _custom_ops
 
-    # Direct paged FP8 reads avoid the full KV gather and temporary staging
-    # buffers. On ZW-M890P with interleaved 384B KV pages, this wins for
-    # q_len <= 512 (up to 1.16x); above 512, high KV reuse makes the one-time
-    # 192B planar K/V gather faster overall.
+    # Short queries benefit from avoiding the full KV gather. At up to 64K
+    # history, 128 rows also enable Q4 reuse in the contiguous attention path.
+    # Use gather for more rows when its staging cost can be amortized.
+    width = regions.shape[1] if regions.ndim == 2 else 0
+    if kv_len >= 131072 and width <= 513:
+        max_paged_rows = 512
+    elif kv_len > 65536:
+        max_paged_rows = 128
+    elif kv_len >= 57344 and width <= 513:
+        max_paged_rows = 128 if width <= 257 else 127
+    elif kv_len >= 16384:
+        max_paged_rows = 32
+    elif kv_len >= 8192:
+        max_paged_rows = 16
+    else:
+        max_paged_rows = 8
+    block = cache.shape[2] if cache.ndim == 4 else 0
     if (
         cache.dtype in _fp8_cache_dtypes()
-        and query.shape[0] <= 512
+        and query.shape[0] <= max_paged_rows
         and cache.ndim == 4
         and cache.shape[1] == 1
-        and cache.shape[2] >= 8
-        and (cache.shape[2] & (cache.shape[2] - 1)) == 0
+        and block >= 8
+        and ((block & (block - 1)) == 0 or block % 64 == 0)
         and cache.shape[3] == 384
         and cache.stride(3) == 1
         and cache.stride(0) % 16 == 0
@@ -1047,10 +1088,12 @@ def fp8_prefill_request(
         and pages.dtype == torch.int32
         and regions.ndim == 2
         and regions.dtype in (torch.int32, torch.int64)
-        and regions.shape[1] <= 1024
+        and width <= 1024
         and regions.stride(1) == 1
     ):
         paged_op = _custom_ops.step5_dsa_fp8_prefill_paged_op()
+        if block & (block - 1):
+            paged_op = getattr(paged_op, "wide", None)
         if paged_op is not None:
             return paged_op(
                 query,
@@ -1188,7 +1231,9 @@ def wrap_decode(original, backend, platform):
                 if platform.is_ppu()
                 else "non_ppu"
             )
-            kind = decode_op_kind(query.device)
+            kind = (
+                decode_op_kind(query.device, cache.shape[2]) if reason is None else None
+            )
             op = compiled_op(kind) if reason is None else None
             if reason is None and op is None:
                 reason = "missing_op"

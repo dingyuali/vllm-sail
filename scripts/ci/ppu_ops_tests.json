@@ -102,7 +102,8 @@
         "id": "step5-decode-score-v2-python",
         "paths": [
           "vllm_sail/models/step5/ops/soft_fp8.py",
-          "vllm_sail/models/step5/ops/sparse_attention_opt.py"
+          "vllm_sail/models/step5/ops/sparse_attention_opt.py",
+          "vllm_sail/patch/enhancement/models/step5_indexer_fp16.py"
         ],
         "test_ids": ["step5-decode-score-v2"]
       },

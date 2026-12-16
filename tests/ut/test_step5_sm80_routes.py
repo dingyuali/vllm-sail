@@ -464,8 +464,9 @@ def test_sm80_fp8_prefill_setting_keeps_reference_fallback(monkeypatch):
         (True, False, False, "missing_op", "prefill_fp8"),
     ],
 )
+@pytest.mark.parametrize("block_size", [64, 256, 384, 512, 1024])
 def test_m890_prefill_gates_on_the_selected_op(
-    monkeypatch, fp8, bf16_op, fp8_op, reason, queried_kind
+    monkeypatch, fp8, bf16_op, fp8_op, reason, queried_kind, block_size
 ):
     monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_PREFILL_FP8", "1" if fp8 else "0")
     path = ROOT / "vllm_sail/models/step5/ops/dsa_native.py"
@@ -484,8 +485,13 @@ def test_m890_prefill_gates_on_the_selected_op(
     }
     _load(path, "prefill_dispatch_kind", namespace)
     candidate = _load(path, "candidate_reason", namespace)
-    assert candidate((512, 16, 192), "bf16", "cuda:0", 64, 513, 0.1) == reason
-    assert queried == [queried_kind]
+    actual = candidate((512, 16, 192), "bf16", "cuda:0", block_size, 513, 0.1)
+    if block_size > 128 and not fp8:
+        assert actual == "geometry"
+        assert not queried
+    else:
+        assert actual == reason
+        assert queried == [queried_kind]
 
 
 @pytest.mark.parametrize(
@@ -1089,3 +1095,55 @@ def test_grouped_dispatch_keeps_architecture_specific_defaults(
             "NARROW_PAGE_OFFSETS": False,
             "BULK_TAIL": False,
         }
+
+
+@pytest.mark.parametrize("error", [RuntimeError, AssertionError])
+@pytest.mark.parametrize("dtype", ["bf16", "fp8"])
+def test_wide_decode_rejects_failed_capability_probe(error, dtype):
+    path = ROOT / "vllm_sail/models/step5/ops/dsa_native.py"
+
+    def fail_probe(device):
+        raise error("device probe failed")
+
+    namespace = {
+        "torch": SimpleNamespace(
+            device=lambda device: SimpleNamespace(type="cuda"),
+            cuda=SimpleNamespace(get_device_capability=fail_probe),
+        ),
+        "_fp8_cache_dtypes": lambda: ("fp8",),
+    }
+    _load(path, "device_reason", namespace)
+    _load(path, "decode_op_kind", namespace)
+    decode_reason = _load(path, "decode_reason", namespace)
+    query = SimpleNamespace(device="cuda:0", is_cuda=True)
+    cache = SimpleNamespace(ndim=4, shape=(2, 1, 192, 384), dtype=dtype)
+    assert decode_reason(query, cache, None, None, None, None, None, 0.1) == (
+        "device_properties"
+    )
+
+
+@pytest.mark.parametrize("capability", [(8, 0), (8, 9)])
+def test_wide_fp8_decode_is_admitted_only_on_sm89(capability):
+    path = ROOT / "vllm_sail/models/step5/ops/dsa_native.py"
+    captured = {}
+
+    def reject_after_recording(*args, **kwargs):
+        captured.update(kwargs)
+        return "recorded"
+
+    namespace = {
+        "torch": SimpleNamespace(
+            device=lambda device: SimpleNamespace(type="cuda"),
+            cuda=SimpleNamespace(get_device_capability=lambda device: capability),
+        ),
+        "_fp8_cache_dtypes": lambda: ("fp8",),
+        "common_reason": reject_after_recording,
+    }
+    _load(path, "device_reason", namespace)
+    _load(path, "decode_op_kind", namespace)
+    decode_reason = _load(path, "decode_reason", namespace)
+    query = SimpleNamespace(device="cuda:0", is_cuda=True)
+    cache = SimpleNamespace(ndim=4, shape=(2, 1, 192, 384), dtype="fp8")
+    assert decode_reason(query, cache, None, None, None, None, None, 0.1) == "recorded"
+    sm89 = capability == (8, 9)
+    assert captured == {"allow_fp8_cache": sm89, "allow_wide_blocks": sm89}

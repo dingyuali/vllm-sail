@@ -340,7 +340,25 @@ def _direct_scores(
     live_tiles = tl.cdiv(tl.minimum(tl.maximum(length, 0), CAPACITY).to(tl.int32), TILE)
     for tile in range(worker, live_tiles, WORKERS):
         region = tile * TILE + tl.arange(0, TILE)
-        col = region // REGIONS_PER_BLOCK
+        # PPU MODIFICATION: begin — reuse an exact unsigned quotient for wide pages.
+        if (
+            REGIONS_PER_BLOCK >= 24
+            and REGIONS_PER_BLOCK <= 128
+            and REGIONS_PER_BLOCK & (REGIONS_PER_BLOCK - 1)
+            and CAPACITY <= 16384
+            and TILE == 128
+        ):
+            # All logical region IDs, including the rounded last tile, are < 2**14.
+            # The upward reciprocal error times any such ID is < 2**21.
+            multiplier: tl.constexpr = (
+                (1 << 21) + REGIONS_PER_BLOCK - 1
+            ) // REGIONS_PER_BLOCK
+            col = ((region.to(tl.uint32) * multiplier) >> 21).to(tl.int32)
+            within = region - col * REGIONS_PER_BLOCK
+        else:
+            col = region // REGIONS_PER_BLOCK
+            within = region % REGIONS_PER_BLOCK
+        # PPU MODIFICATION: end
         physical = tl.load(
             Table + request * TABLE_ROW + col, col < TABLE_COLS, other=-1
         )
@@ -349,9 +367,7 @@ def _direct_scores(
         h = tl.arange(0, 16)
         raw = tl.load(
             Mean
-            + (physical.to(tl.int64) * MEAN_BLOCK + region % REGIONS_PER_BLOCK * 256)[
-                :, None
-            ]
+            + (physical.to(tl.int64) * MEAN_BLOCK + within * 256)[:, None]
             + d[None, :],
             valid[:, None],
             other=0,
@@ -967,7 +983,7 @@ class DirectScoresLaunch(ByteFP8Launch):
 
     @staticmethod
     def _native_score_eligible(args):
-        if args[21] != 8 or (args[12] % 16) != 0 or (args[22] % 16) != 0:
+        if args[21] < 8 or args[21] % 8 or args[12] % 16 or args[22] % 16:
             return False
         # Avoid short-history high-batch regression (M >= 128, seq <= 8K)
         # without introducing host syncs on CUDA Graph capture/replay paths.
@@ -1051,6 +1067,28 @@ class DirectScoresLaunch(ByteFP8Launch):
         baseline = super().__getitem__(grid)
 
         def run(*args, **kwargs):
+            if (
+                grid == (3, 32)
+                and len(args) == 30
+                and args[25:30] == (8, 128, 3, 1, 1)
+                and 16 <= args[21] <= 128
+                and args[21] % 8 == 0
+                and args[22] <= args[21] * 512
+                and 8192 <= args[23] <= 131072
+                and kwargs.get("num_warps", 4) == 4
+                and isinstance(args[0], torch.Tensor)
+                and isinstance(args[2], torch.Tensor)
+                and args[0].dtype == torch.float8_e4m3fn
+                and args[2].dtype == torch.uint8
+                and envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE in ("v0", "v2")
+                and current_platform.is_ppu()
+                and current_platform.has_device_capability(89)
+            ):
+                # The fourth worker shortens each CTA's traversal for the
+                # measured 32-request dense-summary layout.
+                tuned = ByteFP8Launch.__getitem__(self, (4, 32))
+                args = (*args[:27], 4, *args[28:])
+                return self._submit(tuned, args, kwargs, "direct_baseline")
             if not self._eligible(grid, args):
                 return self._submit(baseline, args, kwargs, "direct_baseline")
             guarded_mtp = (
@@ -1063,6 +1101,9 @@ class DirectScoresLaunch(ByteFP8Launch):
             converted = (args[0].view(torch.uint8), *args[1:])
             if guarded_mtp:
                 native_op = self._native_score_op()
+                if args[21] != 8:
+                    # An older extension still supports the Triton wide path.
+                    native_op = getattr(native_op, "wide", None)
                 if native_op is not None and self._native_score_eligible(args):
                     native_args = (
                         converted[0],

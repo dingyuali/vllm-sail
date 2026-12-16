@@ -8,6 +8,7 @@
 #include <torch/all.h>
 #include <torch/library.h>
 #include <limits>
+#include <string>
 
 #define DECLARE_SELECTOR(NS) \
 namespace NS { \
@@ -125,19 +126,25 @@ TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
         "Tensor(a!) workspace, Tensor(b!) regions, Tensor(c!) starts, "
         "int region_block, int page_size, int topk, bool packed, int threads=0, "
         "Tensor(d!)? sorted=None) -> ()");
-  m.def("step5_dsa_decode_select_and_prepare(Tensor scores, Tensor current, "
+  constexpr const char* select_prepare_args =
+        "(Tensor scores, Tensor current, "
         "Tensor kv_cache, Tensor block_table, Tensor positions, Tensor active, "
-        "Tensor(a!) packed_output, int query_len) -> ()");
+        "Tensor(a!) packed_output, int query_len) -> ()";
+  m.def((std::string("step5_dsa_decode_select_and_prepare") + select_prepare_args).c_str());
+  m.def((std::string("step5_dsa_decode_select_and_prepare.wide") + select_prepare_args).c_str());
   m.def("step5_dsa_update_verify(Tensor key, Tensor z, Tensor slots, "
         "Tensor query_start_loc, Tensor seq_lens, Tensor ring_base, "
         "Tensor(a!) mean, Tensor(b!) ring, int ring_capacity) -> ()");
-  m.def("step5_dsa_decode_score_native(Tensor q, Tensor w, Tensor mean, "
+  constexpr const char* score_native_args =
+        "(Tensor q, Tensor w, Tensor mean, "
         "Tensor table, Tensor slots, Tensor seq_lens, "
         "Tensor(a!) scores, Tensor(b!) active, Tensor(c!) positions, "
         "Tensor(d!) current, Tensor(e!) lengths, Tensor(f!) topk_lengths, "
         "int q_token, int w_token, int table_cols, int table_row, "
         "int slot_stride, int seq_stride, int cache_pages, int mean_block, "
-        "int capacity, int score_row, int query_len) -> ()");
+        "int capacity, int score_row, int query_len) -> ()";
+  m.def((std::string("step5_dsa_decode_score_native") + score_native_args).c_str());
+  m.def((std::string("step5_dsa_decode_score_native.wide") + score_native_args).c_str());
   m.def("step5_dsa_prefill_score_native(Tensor query, Tensor pages, "
         "Tensor weights, Tensor lengths, Tensor spans, Tensor(a!) output, "
         "int regions, int pages_per_req, int next_n) -> ()");
@@ -149,9 +156,13 @@ TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
   m.impl("step5_dsa_selector_v2", &step5_selector_v2_dispatch);
   m.impl("step5_dsa_decode_select_and_prepare",
          &step5_dsa_decode_fused::step5_dsa_decode_select_and_prepare);
+  m.impl("step5_dsa_decode_select_and_prepare.wide",
+         &step5_dsa_decode_fused::step5_dsa_decode_select_and_prepare);
   m.impl("step5_dsa_update_verify",
          &step5_dsa_decode_fused::step5_dsa_update_verify);
   m.impl("step5_dsa_decode_score_native",
+         &step5_dsa_decode_fused::step5_dsa_decode_score_native);
+  m.impl("step5_dsa_decode_score_native.wide",
          &step5_dsa_decode_fused::step5_dsa_decode_score_native);
   m.impl("step5_dsa_prefill_score_native",
          &step5_dsa_decode_fused::step5_dsa_prefill_score_native);
