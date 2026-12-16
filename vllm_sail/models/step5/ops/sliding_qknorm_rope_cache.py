@@ -35,6 +35,12 @@ def _sliding_paired(
     head=None,
     row_group=None,
     EXPLICIT_FMA: tl.constexpr = False,
+    k_scale=None,
+    v_scale=None,
+    FP8_KV: tl.constexpr = False,
+    q_scale=None,
+    FP8_Q: tl.constexpr = False,
+    SCALE_IS_INV: tl.constexpr = False,
 ):
     if head is None:
         head = tl.program_id(0)
@@ -63,17 +69,28 @@ def _sliding_paired(
         c = tl.load(rope, live, other=0).to(tl.float32)
         s = tl.load(rope + 96, live, other=0).to(tl.float32)
         if EXPLICIT_FMA:
-            x = tl.fma(-b, s, a * c).to(x.dtype)
-            z = tl.fma(a, s, b * c).to(z.dtype)
+            xf = tl.fma(-b, s, a * c)
+            zf = tl.fma(a, s, b * c)
         else:
-            x = (a * c - b * s).to(x.dtype)
-            z = (b * c + a * s).to(z.dtype)
+            xf = a * c - b * s
+            zf = b * c + a * s
         if head < NQ:
-            out = Q + row[:, None] * (NQ * 192) + head * 192 + pair[None, :]
+            q_out = Q + row[:, None] * (NQ * 192) + head * 192 + pair[None, :]
+            if FP8_Q:
+                inv_q = tl.load(q_scale) if SCALE_IS_INV else (1.0 / tl.load(q_scale))
+                xq = tl.minimum(tl.maximum(xf * inv_q, -448.0), 448.0).to(tl.float8e4nv)
+                zq = tl.minimum(tl.maximum(zf * inv_q, -448.0), 448.0).to(tl.float8e4nv)
+                tl.store(q_out, xq, live)
+                tl.store(q_out + 96, zq, live)
+            else:
+                tl.store(q_out, xf.to(x.dtype), live)
+                tl.store(q_out + 96, zf.to(z.dtype), live)
         else:
-            out = K + row[:, None] * (NK * 192) + (head - NQ) * 192 + pair[None, :]
-        tl.store(out, x, live)
-        tl.store(out + 96, z, live)
+            x = xf.to(x.dtype)
+            z = zf.to(z.dtype)
+            k_out = K + row[:, None] * (NK * 192) + (head - NQ) * 192 + pair[None, :]
+            tl.store(k_out, x, live)
+            tl.store(k_out + 96, z, live)
     if head >= NQ:
         slot = tl.load(Slots + row, (row < rows) & (row < slot_count), other=-1).to(
             tl.int64
@@ -85,8 +102,20 @@ def _sliding_paired(
             dst = KC + page * kb + offset * kt + (head - NQ) * kh + pair[None, :]
         else:
             dst = VC + page * vb + offset * vt + (head - NQ - NK) * vh + pair[None, :]
-        tl.store(dst, x, live)
-        tl.store(dst + 96, z, live)
+        if FP8_KV:
+            sp = k_scale if head < NQ + NK else v_scale
+            inv_s = tl.load(sp) if SCALE_IS_INV else (1.0 / tl.load(sp))
+            x_out = tl.minimum(tl.maximum(x.to(tl.float32) * inv_s, -448.0), 448.0).to(
+                tl.float8e4nv
+            )
+            z_out = tl.minimum(tl.maximum(z.to(tl.float32) * inv_s, -448.0), 448.0).to(
+                tl.float8e4nv
+            )
+            tl.store(dst, x_out, live)
+            tl.store(dst + 96, z_out, live)
+        else:
+            tl.store(dst, x, live)
+            tl.store(dst + 96, z, live)
 
 
 def sliding_paired(
@@ -106,11 +135,26 @@ def sliding_paired(
     bias,
     *,
     tile,
+    k_scale=None,
+    v_scale=None,
+    q_scale=None,
+    fp8_q=False,
+    num_warps=1,
+    scale_is_inv=False,
 ):
+    import torch
+
     assert head_dim == rotary_dim == 192
     rows = qkv.shape[0]
-    q = qkv.new_empty((rows, heads * 192))
+    q = (
+        torch.empty((rows, heads * 192), dtype=torch.float8_e4m3fn, device=qkv.device)
+        if fp8_q
+        else qkv.new_empty((rows, heads * 192))
+    )
     k = qkv.new_empty((rows, kv_heads * 192))
+    fp8_kv = kc.dtype != torch.bfloat16
+    kc_in = kc.view(torch.float8_e4m3fn) if fp8_kv else kc
+    vc_in = vc.view(torch.float8_e4m3fn) if fp8_kv else vc
     _sliding_paired[(heads + 2 * kv_heads, triton.cdiv(rows, tile))](
         qkv,
         qw,
@@ -120,20 +164,26 @@ def sliding_paired(
         slots,
         q,
         k,
-        kc,
-        vc,
+        kc_in,
+        vc_in,
         rows,
         slots.numel(),
         qkv.stride(0),
         rope.stride(0),
-        *kc.stride()[:3],
-        *vc.stride()[:3],
+        *kc_in.stride()[:3],
+        *vc_in.stride()[:3],
         heads,
         kv_heads,
         kc.shape[1],
         eps,
         bias,
         tile,
-        num_warps=1,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        FP8_KV=fp8_kv,
+        q_scale=q_scale,
+        FP8_Q=fp8_q,
+        SCALE_IS_INV=scale_is_inv,
+        num_warps=num_warps,
     )
     return q, k, qkv[:, (heads + kv_heads) * 192 :]

@@ -328,6 +328,108 @@ def _select_native_plan(query, gate, table, lengths, query_len, out=None):
     return None
 
 
+def _select_native_fp8_plan(query, gate, table, lengths, query_len, out=None):
+    import torch
+
+    if (
+        gate.dtype != torch.bfloat16
+        or table.dtype != torch.int32
+        or lengths.dtype != torch.int32
+        or (query.data_ptr() & 3) != 0
+        or (query.stride(0) & 1) != 0
+        or (query.stride(1) & 1) != 0
+    ):
+        return None
+    if out is not None and (
+        (out.data_ptr() & 3) != 0
+        or (out.stride(0) & 1) != 0
+        or (out.stride(1) & 1) != 0
+    ):
+        return None
+    tokens = query.shape[0]
+    if query_len <= 0 or tokens <= 0 or tokens % query_len != 0:
+        return None
+    requests = tokens // query_len
+    if query_len == 4:
+        if requests >= 39:
+            return (4, 1)
+        if requests >= 20:
+            return (4, 4)
+        return (2, 4)
+    if query_len == 2:
+        return (2, 1) if requests > 78 else (2, 4)
+    if query_len in (1, 3):
+        return (1, 1) if tokens > 44 else (1, 4)
+    return None
+
+
+def run_native_fp8_swa(
+    query,
+    key,
+    value,
+    table,
+    lengths,
+    gate,
+    out,
+    scale,
+    query_len,
+    k_scale,
+    v_scale,
+):
+    import torch
+
+    native_op = _native_swa_op()
+    if native_op is None:
+        return False
+    fp8_dtypes = (torch.uint8, torch.float8_e4m3fn)
+    if (
+        key.dtype not in fp8_dtypes
+        or value.dtype not in fp8_dtypes
+        or query.dtype != torch.bfloat16
+        or out.dtype != torch.bfloat16
+        or query.shape[1:] != (16, 192)
+        or key.shape[1:] != (64, 1, 192)
+        or value.shape[1:] != (64, 1, 192)
+        or query.stride(-1) != 1
+        or key.stride(-1) != 1
+        or value.stride(-1) != 1
+        or out.stride(-1) != 1
+        or table.stride(-1) != 1
+        or not isinstance(k_scale, torch.Tensor)
+        or not isinstance(v_scale, torch.Tensor)
+        or not k_scale.is_cuda
+        or not v_scale.is_cuda
+        or k_scale.dtype != torch.float32
+        or v_scale.dtype != torch.float32
+        or k_scale.numel() != 1
+        or v_scale.numel() != 1
+    ):
+        return False
+    plan = _select_native_fp8_plan(query, gate, table, lengths, query_len, out=out)
+    if plan is None:
+        return False
+    from vllm_sail import envs
+
+    native_pack, native_split = plan
+    native_op(
+        query,
+        key,
+        value,
+        table,
+        lengths,
+        gate,
+        out,
+        float(scale),
+        query_len,
+        native_pack,
+        native_split,
+        k_scale,
+        v_scale,
+        envs.VLLM_SAIL_STEP5_FP8_KV_ATTN_DECODE_USE_FP8_MMA,
+    )
+    return True
+
+
 def run_mtp_swa(
     query,
     key,

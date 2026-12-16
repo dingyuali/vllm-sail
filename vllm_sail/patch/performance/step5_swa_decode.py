@@ -47,12 +47,18 @@ def install() -> None:
         original_init(self, *args, **kwargs)
         # PPU MODIFICATION: begin — M890 fails only the capability-103 and
         # FA-version-2 gates; head 192 and the paged KV layout still hold.
+        # FP8 KV cache is admitted on SM89 via native HGGC FP8 SWA decode.
         impl = self.attn.impl
+        kv_dtype = getattr(self.attn, "kv_cache_dtype", "auto")
+        fp8_kv_ok = kv_dtype in ("fp8", "fp8_e4m3") and (
+            current_platform.has_device_capability(89)
+        )
         if (
             not self.fuse_swa_gate
             and not self.use_dsa_backend
             and self.use_head_wise_attn_gate
             and self.params_dtype == torch.bfloat16
+            and (kv_dtype in ("auto", "bfloat16") or fp8_kv_ok)
             and impl.head_size == 192
             and impl.vllm_flash_attn_version in (2, 3)
         ):
@@ -202,6 +208,88 @@ def install() -> None:
         )
         return attention
         # PPU MODIFICATION: end
+
+    orig_fwd_gated = getattr(
+        sparse_attention.Step5SplitKVFlashAttentionImpl,
+        "forward_with_headwise_gate",
+        None,
+    )
+    if orig_fwd_gated is not None:
+
+        @patch(
+            sparse_attention.__name__,
+            "Step5SplitKVFlashAttentionImpl.forward_with_headwise_gate",
+            reason="Dispatch FP8 KV SWA decode to native HGGC FP8 kernel and quantize query on FA3 prefill fallback.",
+            affected_versions=">=0.33.0,<0.34.0",
+            remove_when="Upstream supports FP8 KV in gated SWA decode and prefill fallback.",
+        )
+        @functools.wraps(orig_fwd_gated)
+        def forward_with_headwise_gate(
+            self, layer, query, key, value, kv_cache, attn_metadata, output, gate
+        ):
+            if not sparse_attention.is_quantized_kv_cache(self.kv_cache_dtype):
+                return orig_fwd_gated(
+                    self, layer, query, key, value, kv_cache, attn_metadata, output, gate
+                )
+            # PPU MODIFICATION: begin — FP8 KV path: try native HGGC FP8 SWA decode
+            # for uniform decode/MTP batches, else quantize query for FA3 prefill.
+            if (
+                attn_metadata is not None
+                and attn_metadata.num_actual_tokens
+                and self.dcp_world_size == 1
+                and self.attn_type == sparse_attention.AttentionType.DECODER
+                and attn_metadata.causal is True
+                and query.dtype == torch.bfloat16
+                and gate.dtype == torch.bfloat16
+                and attn_metadata.max_num_splits <= 1
+                and attn_metadata.max_seq_len > 0
+                and self.alibi_slopes is None
+                and self.logits_soft_cap == 0
+                and self.sliding_window is not None
+                and self.sliding_window[0] == 511
+                and self.sliding_window[1] == 0
+                and self.head_size == 192
+                and self.num_heads == 16
+                and self.num_kv_heads == 1
+                and attn_metadata.max_query_len <= 4
+                and attn_metadata.num_actual_tokens
+                == attn_metadata.seq_lens.shape[0] * attn_metadata.max_query_len
+                and current_platform.has_device_capability(89)
+            ):
+                from vllm_sail.models.step5.ops.swa_decode import run_native_fp8_swa
+
+                n = attn_metadata.num_actual_tokens
+                key_cache, value_cache = self._split_kv_cache(kv_cache)
+                requests = attn_metadata.seq_lens.shape[0]
+                if run_native_fp8_swa(
+                    query[:n],
+                    key_cache,
+                    value_cache,
+                    attn_metadata.block_table[:requests],
+                    attn_metadata.seq_lens,
+                    gate[:n],
+                    output[:n],
+                    self.scale,
+                    attn_metadata.max_query_len,
+                    layer._k_scale,
+                    layer._v_scale,
+                ):
+                    return output
+
+            q_in = query
+            if (
+                getattr(layer, "query_quant", None) is not None
+                and self.supports_quant_query_input
+                and q_in.dtype != current_platform.fp8_dtype()
+            ):
+                q_fp8, _ = layer.query_quant(
+                    q_in.reshape(-1, q_in.shape[-1]), layer._q_scale
+                )
+                q_in = q_fp8.view_as(q_in)
+            self.forward(layer, q_in, key, value, kv_cache, attn_metadata, output)
+            gated = sparse_attention.headwise_sigmoid_gate(output.flatten(1), gate)
+            return output.copy_(gated.view_as(output))
+            # PPU MODIFICATION: end
 
     _installed = True
 

@@ -28,9 +28,16 @@ inline void no_alias(const at::Tensor& out, std::initializer_list<at::Tensor> in
   for (const auto& t : inputs) TORCH_CHECK(!out.is_alias_of(t), "native DSA: output aliases input");
 }
 inline void common(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions,
-    const at::Tensor& table, const at::Tensor& pos, const at::Tensor& out, double scale) {
+    const at::Tensor& table, const at::Tensor& pos, const at::Tensor& out, double scale,
+    bool allow_fp8_cache = false) {
   tensor(q, q, at::kBFloat16, 3); tensor(out, q, at::kBFloat16, 3);
-  tensor(cache, q, at::kBFloat16, 4); tensor(regions, q, at::kLong, 2);
+  const auto cache_dtype = cache.scalar_type();
+  if (allow_fp8_cache && (cache_dtype == at::kByte || cache_dtype == at::kFloat8_e4m3fn)) {
+    tensor(cache, q, cache_dtype, 4);
+  } else {
+    tensor(cache, q, at::kBFloat16, 4);
+  }
+  tensor(regions, q, at::kLong, 2);
   tensor(table, q, at::kInt, 2); tensor(pos, q, at::kLong, 1);
   const auto* prop = at::cuda::getDeviceProperties(q.get_device());
   TORCH_CHECK(prop->major == 8 && prop->minor == 9, "native DSA: only PPU 1.5 (sm89) is supported");
@@ -73,8 +80,19 @@ inline void prefill(const at::Tensor& q, const at::Tensor& cache, const at::Tens
 }
 inline void decode(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions,
     const at::Tensor& table, const at::Tensor& pos, const at::Tensor& active, const at::Tensor& out,
-    const std::optional<at::Tensor>& gate, int64_t query_len, double scale) {
-  common(q, cache, regions, table, pos, out, scale); tensor(active, q, at::kBool, 1);
+    const std::optional<at::Tensor>& gate, int64_t query_len, double scale,
+    const std::optional<at::Tensor>& k_scale = std::nullopt,
+    const std::optional<at::Tensor>& v_scale = std::nullopt) {
+  common(q, cache, regions, table, pos, out, scale, /*allow_fp8_cache=*/true);
+  tensor(active, q, at::kBool, 1);
+  if (cache.scalar_type() != at::kBFloat16) {
+    TORCH_CHECK(k_scale.has_value() && v_scale.has_value() &&
+                k_scale->is_cuda() && k_scale->device() == q.device() &&
+                k_scale->scalar_type() == at::kFloat && k_scale->numel() == 1 &&
+                v_scale->is_cuda() && v_scale->device() == q.device() &&
+                v_scale->scalar_type() == at::kFloat && v_scale->numel() == 1,
+                "native decode: FP8 KV cache requires 1-element float32 CUDA k_scale/v_scale");
+  }
   TORCH_CHECK(query_len > 0 && query_len <= INT_MAX / cache.size(1), "native decode: unsupported query_len");
   const int64_t per = query_len * cache.size(1);
   TORCH_CHECK(q.size(0) % per == 0 && table.size(0) >= q.size(0) / per &&

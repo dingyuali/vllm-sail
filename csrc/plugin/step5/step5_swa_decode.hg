@@ -7,7 +7,9 @@
 
 #include <cmath>
 #include <cstdint>
+#include <optional>
 
+#include "step5_fp8_mma.cuh"
 #include "step5_native_device.cuh"
 #include "step5_runtime.h"
 
@@ -15,14 +17,25 @@ namespace step5_swa_native {
 
 using step5_dsa_native::MmaAccumulator;
 using step5_dsa_native::MmaOperand;
+using step5_dsa_native::bf16x2_to_f16x2;
 using step5_dsa_native::clear_fragment;
+using step5_dsa_native::dequant_k_pair;
+using step5_dsa_native::dequant_v_pair;
+using step5_dsa_native::f32x4_to_e4m3x4;
 using step5_dsa_native::head_max;
 using step5_dsa_native::head_sum;
 using step5_dsa_native::kHeadDim;
 using step5_dsa_native::kHeadMmaTiles;
 using step5_dsa_native::ldm_x4;
 using step5_dsa_native::ldm_x4_trans;
+using step5_dsa_native::ldm_x4_trans_u16;
+using step5_dsa_native::ldm_x4_u16;
+using step5_dsa_native::load_and_quant_query_fp8;
 using step5_dsa_native::mma_bf16;
+using step5_dsa_native::mma_f16;
+using step5_dsa_native::mma_fp8;
+using step5_dsa_native::pack_v_fp8_pair;
+using step5_dsa_native::reorder_fp8_output_pair;
 
 constexpr int kNT = 4;            // 64 tokens per page / 16 = 4 MMA N-tiles
 constexpr int kHeadDimPad = 196;  // +4 floats eliminates 4-way SMEM bank conflicts
@@ -70,6 +83,8 @@ struct Args {
   int query_len;
   int table_width;
   int num_pages;
+  const float* k_scale_ptr;
+  const float* v_scale_ptr;
 };
 
 __device__ __forceinline__ int load_phys_page(
@@ -582,21 +597,39 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_kernel(
 #endif
 }
 
+#include "step5_swa_decode_fp8.cuh"
+
 void run(const at::Tensor& query, const at::Tensor& key_cache,
          const at::Tensor& value_cache, const at::Tensor& block_table,
          const at::Tensor& seq_lens, const at::Tensor& gate,
          const at::Tensor& output, double scale, int64_t query_len,
-         int64_t pack, int64_t split) {
+         int64_t pack, int64_t split,
+         const std::optional<at::Tensor>& k_scale = std::nullopt,
+         const std::optional<at::Tensor>& v_scale = std::nullopt,
+         bool fp8_mma = true) {
   TORCH_CHECK(query.is_cuda() && key_cache.is_cuda() && value_cache.is_cuda() &&
                   block_table.is_cuda() && seq_lens.is_cuda() &&
                   gate.is_cuda() && output.is_cuda(),
               "step5_swa_native_decode expects CUDA/PPU tensors");
+  const bool fp8_kv =
+      (key_cache.scalar_type() == at::kByte ||
+       key_cache.scalar_type() == at::kFloat8_e4m3fn) &&
+      (value_cache.scalar_type() == at::kByte ||
+       value_cache.scalar_type() == at::kFloat8_e4m3fn);
   TORCH_CHECK(query.scalar_type() == at::kBFloat16 &&
-                  key_cache.scalar_type() == at::kBFloat16 &&
-                  value_cache.scalar_type() == at::kBFloat16 &&
                   gate.scalar_type() == at::kBFloat16 &&
-                  output.scalar_type() == at::kBFloat16,
-              "step5_swa_native_decode expects BF16 query/key/value/gate/output");
+                  output.scalar_type() == at::kBFloat16 &&
+                  (fp8_kv || (key_cache.scalar_type() == at::kBFloat16 &&
+                              value_cache.scalar_type() == at::kBFloat16)),
+              "step5_swa_native_decode expects BF16 query/gate/output and BF16 or FP8 KV cache");
+  if (fp8_kv) {
+    TORCH_CHECK(k_scale.has_value() && v_scale.has_value() &&
+                    k_scale->is_cuda() && k_scale->device() == query.device() &&
+                    k_scale->scalar_type() == at::kFloat && k_scale->numel() == 1 &&
+                    v_scale->is_cuda() && v_scale->device() == query.device() &&
+                    v_scale->scalar_type() == at::kFloat && v_scale->numel() == 1,
+                "step5_swa_native_decode FP8 KV requires 1-element float32 CUDA k_scale/v_scale");
+  }
   TORCH_CHECK(block_table.scalar_type() == at::kInt &&
                   seq_lens.scalar_type() == at::kInt,
               "step5_swa_native_decode expects int32 block_table and seq_lens");
@@ -650,10 +683,52 @@ void run(const at::Tensor& query, const at::Tensor& key_cache,
   p.query_len = static_cast<int>(query_len);
   p.table_width = static_cast<int>(block_table.size(1));
   p.num_pages = static_cast<int>(std::min(key_cache.size(0), value_cache.size(0)));
+  p.k_scale_ptr = (fp8_kv && k_scale) ? k_scale->data_ptr<float>() : nullptr;
+  p.v_scale_ptr = (fp8_kv && v_scale) ? v_scale->data_ptr<float>() : nullptr;
 
   const auto stream = get_current_cuda_stream(query.get_device());
   const int grid = static_cast<int>(rows / pack);
-  if (pack == 4 && split == 1) {
+  if (fp8_kv) {
+    if (fp8_mma) {
+      if (pack == 1 && split == 1) {
+        swa_aiu_direct_fp8_kernel<1><<<grid, 32, 0, stream>>>(p);
+      } else if (pack == 1 && split == 4) {
+        swa_aiu_split_fp8_kernel<1, 4><<<grid, 128, 0, stream>>>(p);
+      } else if (pack == 2 && split == 1) {
+        swa_aiu_direct_fp8_kernel<2><<<grid, 64, 0, stream>>>(p);
+      } else if (pack == 2 && split == 4) {
+        swa_aiu_split_fp8_kernel<2, 4><<<grid, 256, 0, stream>>>(p);
+      } else if (pack == 4 && split == 1) {
+        swa_aiu_direct_fp8_kernel<4><<<grid, 128, 0, stream>>>(p);
+      } else if (pack == 4 && split == 2) {
+        swa_aiu_split_fp8_kernel<4, 2><<<grid, 256, 0, stream>>>(p);
+      } else if (pack == 4 && split == 4) {
+        swa_aiu_split_fp8_kernel<4, 4><<<grid, 512, 0, stream>>>(p);
+      } else {
+        TORCH_CHECK(false, "step5_swa_native_decode FP8 unsupported (pack, split)=(",
+                    pack, ", ", split, ")");
+      }
+    } else {
+      if (pack == 1 && split == 1) {
+        swa_aiu_direct_fp8_f16_kernel<1><<<grid, 32, 0, stream>>>(p);
+      } else if (pack == 1 && split == 4) {
+        swa_aiu_split_fp8_f16_kernel<1, 4><<<grid, 128, 0, stream>>>(p);
+      } else if (pack == 2 && split == 1) {
+        swa_aiu_direct_fp8_f16_kernel<2><<<grid, 64, 0, stream>>>(p);
+      } else if (pack == 2 && split == 4) {
+        swa_aiu_split_fp8_f16_kernel<2, 4><<<grid, 256, 0, stream>>>(p);
+      } else if (pack == 4 && split == 1) {
+        swa_aiu_direct_fp8_f16_kernel<4><<<grid, 128, 0, stream>>>(p);
+      } else if (pack == 4 && split == 2) {
+        swa_aiu_split_fp8_f16_kernel<4, 2><<<grid, 256, 0, stream>>>(p);
+      } else if (pack == 4 && split == 4) {
+        swa_aiu_split_fp8_f16_kernel<4, 4><<<grid, 512, 0, stream>>>(p);
+      } else {
+        TORCH_CHECK(false, "step5_swa_native_decode FP8 unsupported (pack, split)=(",
+                    pack, ", ", split, ")");
+      }
+    }
+  } else if (pack == 4 && split == 1) {
     swa_aiu_direct_kernel<4><<<grid, 128, 0, stream>>>(p);
   } else if (pack == 2 && split == 4) {
     swa_aiu_split_kernel<2, 4><<<grid, 256, 0, stream>>>(p);
@@ -675,7 +750,8 @@ TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
       "step5_swa_native_decode(Tensor query, Tensor key_cache, "
       "Tensor value_cache, Tensor block_table, Tensor seq_lens, Tensor gate, "
       "Tensor(a!) output, float scale, int query_len, int pack, "
-      "int split) -> ()");
+      "int split, Tensor? k_scale=None, Tensor? v_scale=None, "
+      "bool fp8_mma=True) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {

@@ -251,50 +251,56 @@ __global__ __launch_bounds__(128) void stream_attention(Decode p) {
 #endif
 }
 
+template <int Splits = kStreamSplits>
 __global__ void merge_attention_fragments(Decode p) {
 #if __HGGC_ARCH__ >= 150
   constexpr int kHeads = 16;
-  constexpr int kGroup = 8;  // Seven split lanes and one padding lane.
+  constexpr int kGroup = Splits <= 8 ? 8 : 16;
+  constexpr int kHeadPasses = (kHeads * kGroup) / (kMergeWarps * 32);
   constexpr int kTiles = kHeadMmaTiles / kMergeWarps;
-  static_assert(kStreamSplits == kGroup - 1 && kHeads * kGroup == kMergeWarps * 32);
+  static_assert(Splits <= kGroup && (kHeads * kGroup) % (kMergeWarps * 32) == 0);
   const int row = blockIdx.x / kTiles;
   if (!p.active[row] && !p.clear_inactive) return;
   const int d = (blockIdx.x % kTiles) * kMergeWarps + threadIdx.x / 32;
   const int lane = threadIdx.x & 31;
   const int split = threadIdx.x % kGroup;
-  const int split_head = threadIdx.x / kGroup;
-  __shared__ float weights[kStreamSplits][kHeads], gate[kHeads];
-  float2 stats = make_float2(-INFINITY, 0.f);
-  if (split < kStreamSplits) {
-    const int index = (row * kStreamSplits + split) * kHeads + split_head;
-    stats = reinterpret_cast<const float2*>(p.partial_lse)[index];
+  const int heads_per_pass = (kMergeWarps * 32) / kGroup;
+  __shared__ float weights[Splits][kHeads], gate[kHeads];
+#pragma unroll
+  for (int pass = 0; pass < kHeadPasses; ++pass) {
+    const int split_head = pass * heads_per_pass + threadIdx.x / kGroup;
+    float2 stats = make_float2(-INFINITY, 0.f);
+    if (split < Splits) {
+      const int index = (row * Splits + split) * kHeads + split_head;
+      stats = reinterpret_cast<const float2*>(p.partial_lse)[index];
+    }
+    float peak = stats.x;
+#pragma unroll
+    for (int offset = 1; offset < kGroup; offset *= 2)
+      peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, offset, kGroup));
+    const float weight = peak > -INFINITY ? __exp2f(stats.x - peak) : 0.f;
+    float norm = weight == 0.f ? 0.f : weight * stats.y;
+#pragma unroll
+    for (int offset = 1; offset < kGroup; offset *= 2)
+      norm += __shfl_xor_sync(0xffffffffu, norm, offset, kGroup);
+    if (split < Splits) weights[split][split_head] = norm > 0.f ? weight / norm : 0.f;
+    if (split == 0) gate[split_head] = p.gate_value(row, split_head);
   }
-  float peak = stats.x;
-#pragma unroll
-  for (int offset = 1; offset < kGroup; offset *= 2)
-    peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, offset, kGroup));
-  const float weight = peak > -INFINITY ? __exp2f(stats.x - peak) : 0.f;
-  float norm = weight == 0.f ? 0.f : weight * stats.y;
-#pragma unroll
-  for (int offset = 1; offset < kGroup; offset *= 2)
-    norm += __shfl_xor_sync(0xffffffffu, norm, offset, kGroup);
-  if (split < kStreamSplits) weights[split][split_head] = norm > 0.f ? weight / norm : 0.f;
-  if (split == 0) gate[split_head] = p.gate_value(row, split_head);
   __syncthreads();
 
   const int head = lane / 4;
   const auto* partial = reinterpret_cast<const float4*>(p.partial);
-  float4 values[kStreamSplits][2], result[2] = {};
+  float4 values[Splits][2], result[2] = {};
 #pragma unroll
-  for (int s = 0; s < kStreamSplits; ++s) {
-    const int tile = (row * kHeadMmaTiles + d) * kStreamSplits + s;
+  for (int s = 0; s < Splits; ++s) {
+    const int tile = (row * kHeadMmaTiles + d) * Splits + s;
 #pragma unroll
     for (int half = 0; half < 2; ++half) values[s][half] = partial[(tile * 2 + half) * 32 + lane];
   }
   auto combine = [&]<bool SkipZero>() {
     result[0] = result[1] = {};
 #pragma unroll
-    for (int s = 0; s < kStreamSplits; ++s) {
+    for (int s = 0; s < Splits; ++s) {
       const float w0 = weights[s][head], w1 = weights[s][8 + head];
 #pragma unroll
       for (int half = 0; half < 2; ++half) {

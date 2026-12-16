@@ -28,8 +28,13 @@ def _supported(
     *,
     allow_fp8_cache=False,
 ):
+    valid_kv_dtypes = (
+        ("auto", "bfloat16", "fp8", "fp8_e4m3")
+        if allow_fp8_cache
+        else ("auto", "bfloat16")
+    )
     if (
-        kv_cache_dtype not in ("auto", "bfloat16")
+        kv_cache_dtype not in valid_kv_dtypes
         or head_dim != 192
         or rotary_dim not in (64, 192)
         or num_q_heads <= 0
@@ -197,10 +202,23 @@ def fused_qknorm_rope_cache(
     k_scale=None,
     v_scale=None,
 ):
+    fp8_kv = kv_cache_dtype in ("fp8", "fp8_e4m3") and key_cache.dtype in (
+        torch.uint8,
+        torch.float8_e4m3fn,
+    )
+    fp8_scales_ok = not fp8_kv or all(
+        isinstance(s, torch.Tensor)
+        and s.is_cuda
+        and s.device == qkv.device
+        and s.dtype == torch.float32
+        and s.numel() == 1
+        for s in (k_scale, v_scale)
+    )
     if (
         current_platform.is_ppu()
         and envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV
         and current_platform.has_device_capability(89)
+        and fp8_scales_ok
         and _supported(
             qkv,
             q_weight,
@@ -215,8 +233,10 @@ def fused_qknorm_rope_cache(
             head_dim,
             rotary_dim,
             kv_cache_dtype,
+            allow_fp8_cache=fp8_kv,
         )
     ):
+        extra = (k_scale, v_scale) if fp8_kv else ()
         q, k = torch.ops.vllm.ppu_step5_qknorm_rope_cache(
             qkv,
             q_weight,
@@ -231,6 +251,7 @@ def fused_qknorm_rope_cache(
             rotary_dim,
             eps,
             norm_weight_bias,
+            *extra,
         )
         return q, k, qkv[:, (num_q_heads + num_kv_heads) * head_dim :]
     return _original(

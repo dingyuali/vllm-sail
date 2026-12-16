@@ -11,7 +11,6 @@ from vllm_sail.models.step5.ops.indexer_per_token import (
 from vllm_sail.models.step5.ops.qknorm_rope_cache import _qknorm_rope_cache_kernel
 from vllm_sail.models.step5.ops.sliding_qknorm_rope_cache import _sliding_paired
 from vllm_sail.models.step5.ops.soft_fp8 import _indexer_norm_rope, indexer_fp16
-from vllm_sail.models.step5.ops.step5_joint_fp8_kv import _prepare_native_fp8_at
 
 
 @triton.jit
@@ -57,43 +56,9 @@ def _prepare_main_at(
     k_scale,
     v_scale,
     FP8_KV: tl.constexpr,
+    SCALE_IS_INV: tl.constexpr = False,
 ):
-    if FP8_KV:
-        _prepare_native_fp8_at(
-            m_qkv_ptr,
-            m_positions_ptr,
-            m_q_weight_ptr,
-            m_k_weight_ptr,
-            m_cos_sin_ptr,
-            m_q_out_ptr,
-            m_k_out_ptr,
-            m_key_cache_ptr,
-            m_value_cache_ptr,
-            m_slot_mapping_ptr,
-            m_qkv_row_stride,
-            m_cache_stride,
-            m_kc_block_stride,
-            m_kc_token_stride,
-            m_kc_head_stride,
-            m_vc_block_stride,
-            m_vc_token_stride,
-            m_vc_head_stride,
-            m_num_slot_rows,
-            m_Q_SIZE,
-            m_KV_SIZE,
-            m_NQ,
-            m_NK,
-            m_ROT_DIM,
-            m_HALF_ROT,
-            m_EPS,
-            m_WEIGHT_OFFSET,
-            m_BLOCK_SIZE,
-            k_scale,
-            v_scale,
-            head,
-            token,
-        )
-    elif PAIRED:
+    if PAIRED:
         _sliding_paired(
             m_qkv_ptr,
             m_q_weight_ptr,
@@ -124,6 +89,10 @@ def _prepare_main_at(
             head=head,
             row_group=token,
             EXPLICIT_FMA=EXPLICIT_FMA,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            FP8_KV=FP8_KV,
+            SCALE_IS_INV=SCALE_IS_INV,
         )
     else:
         _qknorm_rope_cache_kernel(
@@ -164,6 +133,10 @@ def _prepare_main_at(
             slot=head,
             pid_t=token,
             EXPLICIT_FMA=EXPLICIT_FMA,
+            k_scale_ptr=k_scale,
+            v_scale_ptr=v_scale,
+            FP8_KV=FP8_KV,
+            SCALE_IS_INV=SCALE_IS_INV,
         )
 
 
@@ -244,6 +217,7 @@ def _joint_slot_first(
     FP8_KV: tl.constexpr,
     i_PAD_FOLD: tl.constexpr,
     i_NUM_PAD_PROG: tl.constexpr,
+    SCALE_IS_INV: tl.constexpr = False,
 ):
     token = tl.program_id(0)
     slot = tl.program_id(1)
@@ -351,6 +325,7 @@ def _joint_slot_first(
             k_scale=k_scale,
             v_scale=v_scale,
             FP8_KV=FP8_KV,
+            SCALE_IS_INV=SCALE_IS_INV,
         )
 
 
@@ -424,6 +399,7 @@ def _joint_per_token(
     v_scale,
     FP8_KV: tl.constexpr,
     LARGE_GRID: tl.constexpr = False,
+    SCALE_IS_INV: tl.constexpr = False,
 ):
     token = tl.program_id(1)
     if LARGE_GRID:
@@ -431,7 +407,7 @@ def _joint_per_token(
         if token >= m_num_tokens:
             return
     slot = tl.program_id(0)
-    main_heads: tl.constexpr = (m_NQ // 2 if FP8_KV else m_NQ) + 2 * m_NK
+    main_heads: tl.constexpr = m_NQ + 2 * m_NK
     if slot < main_heads:
         _prepare_main_at(
             m_qkv_ptr,
@@ -475,6 +451,7 @@ def _joint_per_token(
             k_scale=k_scale,
             v_scale=v_scale,
             FP8_KV=FP8_KV,
+            SCALE_IS_INV=SCALE_IS_INV,
         )
     else:
         _dsa_indexer_qknorm_rope_kernel_per_token(
@@ -563,7 +540,7 @@ def joint_prepare(
     main_v = qkv[:, (nq + nk) * 192 :]
     fp8_kv = kc.dtype != torch.bfloat16
     if fp8_kv:
-        kc, vc = kc.view(torch.uint8), vc.view(torch.uint8)
+        kc, vc = kc.view(torch.float8_e4m3fn), vc.view(torch.float8_e4m3fn)
     else:
         k_scale = v_scale = None
     main = (
@@ -599,8 +576,17 @@ def joint_prepare(
         1,
     )
     index_q = q if q.dtype == torch.float16 else q.view(torch.uint8)
-    main_heads = (nq // 2 if fp8_kv else nq) + 2 * nk
+    main_heads = nq + 2 * nk
     paired = rotary == 192 and tokens >= 512
+    scale_is_inv = False
+    ks_arg, vs_arg = k_scale, v_scale
+    if fp8_kv:
+        from .qknorm_rope_cache import cached_inv_scale
+
+        inv_k, ok_k = cached_inv_scale(k_scale)
+        inv_v, ok_v = cached_inv_scale(v_scale)
+        if ok_k and ok_v:
+            ks_arg, vs_arg, scale_is_inv = inv_k, inv_v, True
     if per_token:
         indexer = (
             query,
@@ -641,9 +627,10 @@ def joint_prepare(
             PAIRED=paired,
             HEADS_PER_CTA=heads_per_cta,
             LARGE_GRID=token_groups > 1,
-            k_scale=k_scale,
-            v_scale=v_scale,
+            k_scale=ks_arg,
+            v_scale=vs_arg,
             FP8_KV=fp8_kv,
+            SCALE_IS_INV=scale_is_inv,
             num_warps=1,
         )
     else:
@@ -700,9 +687,10 @@ def joint_prepare(
             i_PAD_FOLD=pad_fold,
             i_NUM_PAD_PROG=num_pad_prog,
             PAIRED=paired,
-            k_scale=k_scale,
-            v_scale=v_scale,
+            k_scale=ks_arg,
+            v_scale=vs_arg,
             FP8_KV=fp8_kv,
+            SCALE_IS_INV=scale_is_inv,
             num_warps=1,
             enable_fp_fusion=False,
         )

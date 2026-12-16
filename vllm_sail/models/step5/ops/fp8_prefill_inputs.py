@@ -80,30 +80,38 @@ def prepare_fp8_prefill_inputs(cache, pages, regions, kv_len):
     import torch
 
     rows, width = regions.shape
-    kv = cache.new_empty((2, kv_len, 1, 192))
+    fp8_cache = cache.dtype in (torch.uint8, torch.float8_e4m3fn)
+    cache_in = cache.view(torch.uint8) if fp8_cache else cache
+    kv = cache_in.new_empty((2, kv_len, 1, 192))
     slots = torch.empty((rows, 1, width), dtype=torch.int32, device=regions.device)
     kv_tiles = triton.cdiv(kv_len, 8)
     num_slots = rows * width
     _prepare_fp8_prefill_inputs[(kv_tiles + triton.cdiv(num_slots, 256),)](
-        cache,
+        cache_in,
         pages,
         regions,
         kv[0],
         kv[1],
         slots,
-        cache.stride(0),
-        cache.stride(2),
+        cache_in.stride(0),
+        cache_in.stride(2),
         pages.stride(0),
         *regions.stride(),
         kv_len,
         num_slots,
-        cache.shape[0],
+        cache_in.shape[0],
         kv_tiles,
-        PAGE_SIZE=cache.shape[2],
+        PAGE_SIZE=cache_in.shape[2],
         WIDTH=width,
         ROWS=8,
         SLOTS=256,
         DENSE_REGIONS=regions.is_contiguous(),
         WIDE_SLOTS=num_slots >= 2**31,
     )
+    if fp8_cache:
+        return (
+            kv[0].view(torch.float8_e4m3fn),
+            kv[1].view(torch.float8_e4m3fn),
+            slots,
+        )
     return kv[0], kv[1], slots

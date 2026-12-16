@@ -58,19 +58,24 @@ class Step5Attention:
             # PPU MODIFICATION: begin
             from vllm_sail.patch.performance.step5_joint_prepare import (
                 maybe_prepare_prefill,
+                maybe_prepare_swa_fp8_prefill,
             )
 
-            joint = maybe_prepare_prefill(
-                self,
-                positions,
-                hidden_states,
-                qkv,
-                qkzg,
-                slot_mapping,
-                key_cache,
-                value_cache,
-                decode_slots,
-                fuse_prepare=fuse_prepare,
+            joint = (
+                maybe_prepare_prefill(
+                    self,
+                    positions,
+                    hidden_states,
+                    qkv,
+                    qkzg,
+                    slot_mapping,
+                    key_cache,
+                    value_cache,
+                    decode_slots,
+                    fuse_prepare=fuse_prepare,
+                )
+                if self.sparse_attn is not None
+                else None
             )
             if joint is not None:
                 (q, k, v), prepared_indexer = joint
@@ -92,25 +97,39 @@ class Step5Attention:
                     decode_slots,
                 )
             else:
-                q, k, v = ops.fused_qknorm_rope_cache(
-                    qkv,
-                    self.q_norm.weight,
-                    self.k_norm.weight,
-                    self.rotary_emb.cos_sin_cache,
+                # PPU MODIFICATION: begin — Fuse FP8 Q quant into _sliding_paired for SWA prefill.
+                swa_fp8 = maybe_prepare_swa_fp8_prefill(
+                    self,
                     positions,
+                    qkv,
                     slot_mapping,
                     key_cache,
                     value_cache,
-                    self.num_heads,
-                    self.num_kv_heads,
-                    self.head_dim,
-                    self.rotary_dim if self.use_rope else 0,
-                    self.q_norm.variance_epsilon,
-                    float(self.zero_centered),
-                    self.attn.kv_cache_dtype,
-                    self.attn._k_scale,
-                    self.attn._v_scale,
+                    attn_metadata,
                 )
+                if swa_fp8 is not None:
+                    q, k, v = swa_fp8
+                else:
+                    # PPU MODIFICATION: end
+                    q, k, v = ops.fused_qknorm_rope_cache(
+                        qkv,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        self.rotary_emb.cos_sin_cache,
+                        positions,
+                        slot_mapping,
+                        key_cache,
+                        value_cache,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        self.head_dim,
+                        self.rotary_dim if self.use_rope else 0,
+                        self.q_norm.variance_epsilon,
+                        float(self.zero_centered),
+                        self.attn.kv_cache_dtype,
+                        self.attn._k_scale,
+                        self.attn._v_scale,
+                    )
             kv_cache_dummy_dep = q.new_empty(0)
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -149,11 +168,13 @@ class Step5Attention:
                 and self.attn.kv_sharing_target_layer_name is None
             ):
                 unified_kv_cache_update(key, value, self.attn.layer_name)
+            # PPU MODIFICATION: begin — Use qkv.dtype (BF16) since q may be pre-quantized FP8.
             attn_output = torch.empty(
                 (q.shape[0], self.num_heads, self.head_dim),
-                dtype=q.dtype,
+                dtype=qkv.dtype,
                 device=q.device,
             )
+            # PPU MODIFICATION: end
             step5_swa_attention_with_output(
                 q.view(-1, self.num_heads, self.head_dim),
                 key,

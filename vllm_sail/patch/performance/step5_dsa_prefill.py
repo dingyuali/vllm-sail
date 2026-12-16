@@ -147,7 +147,7 @@ def _can_fused_select_and_prepare(
         or scores.shape[1] <= 16384
         or scores.shape[1] % 4 != 0
         or kv_cache.ndim != 4
-        or kv_cache.dtype != torch.bfloat16
+        or kv_cache.dtype not in (torch.bfloat16, *modern._fp8_cache_dtypes())
         or kv_cache.shape[1] != 1
         or query.ndim != 3
         or query.shape[1] != 16
@@ -219,23 +219,26 @@ def _install_native_decode(adapter_module):
             query_len=1,
             gate=None,
         ):
-            if (
-                k_scale is None
-                and v_scale is None
-                and _can_fused_select_and_prepare(
-                    query,
-                    kv_cache,
-                    scores,
-                    current,
-                    topk,
-                    block_table,
-                    positions,
-                    active,
-                    out,
-                    query_len,
-                )
+            fp8_cache = getattr(kv_cache, "dtype", None) in modern._fp8_cache_dtypes()
+            scales_ok = (
+                (k_scale is not None and v_scale is not None)
+                if fp8_cache
+                else (k_scale is None and v_scale is None)
+            )
+            if scales_ok and _can_fused_select_and_prepare(
+                query,
+                kv_cache,
+                scores,
+                current,
+                topk,
+                block_table,
+                positions,
+                active,
+                out,
+                query_len,
             ):
                 import torch
+
                 from vllm_sail import _custom_ops
 
                 op = modern.compiled_op("decode")
@@ -245,6 +248,11 @@ def _install_native_decode(adapter_module):
                         (query.shape[0], topk + 1),
                         dtype=torch.int64,
                         device=scores.device,
+                    )
+                    scale_kw = (
+                        {"k_scale": k_scale, "v_scale": v_scale}
+                        if fp8_cache
+                        else {}
                     )
                     reason = modern.decode_reason(
                         query,
@@ -257,8 +265,11 @@ def _install_native_decode(adapter_module):
                         scale,
                         query_len,
                         gate,
+                        **scale_kw,
                     )
                     if reason is None:
+                        from vllm_sail import envs
+
                         _custom_ops.step5_dsa_decode_select_and_prepare(
                             scores,
                             current,
@@ -268,6 +279,16 @@ def _install_native_decode(adapter_module):
                             active,
                             packed,
                             query_len,
+                        )
+                        submit_kw = (
+                            {
+                                **scale_kw,
+                                "fp8_mma": (
+                                    envs.VLLM_SAIL_STEP5_FP8_KV_ATTN_DECODE_USE_FP8_MMA
+                                ),
+                            }
+                            if fp8_cache
+                            else scale_kw
                         )
                         op(
                             query,
@@ -283,6 +304,7 @@ def _install_native_decode(adapter_module):
                             gate,
                             True,
                             True,
+                            **submit_kw,
                         )
                         return
             return orig_select_and_run(

@@ -244,6 +244,18 @@ __device__ __forceinline__ void wait_next_kv(int tile, int tiles) {
     __syncthreads();
   }
 }
+struct PagedKVView {
+  const E4M3* cache;
+  const int32_t* pages;
+  int64_t page_stride;
+  int64_t head_stride;
+  int64_t token_stride;
+  int64_t pt_stride;
+  int page_size;
+  int page_shift;
+  int page_mask;
+  int num_pages;
+};
 }  // namespace step5_dsa_fp8::detail
 
 // Four queries share region-major K/V staging. Each query uses two warps,
@@ -382,13 +394,14 @@ __device__ __forceinline__ void paired_v_load(uint32_t* first, uint32_t* second,
 
 // Each entry packs a region and inclusive causal visible-token counts.
 // Duplicate valid slots retain list semantics by using the original consumer.
-template <int BitmapCapacity = 256>
-__device__ __forceinline__ void prepare(const int* regions,
+template <int BitmapCapacity = 256, bool Paged = false, typename RegionIdx = int>
+__device__ __forceinline__ void prepare(const RegionIdx* regions,
                                         const int64_t* positions, int* info,
                                         PackedWord* packed, int q_len,
                                         int kv_len, int heads, int width,
                                         int64_t rq, int64_t rh,
-                                        int logical_group) {
+                                        int logical_group,
+                                        PagedKVView paged = {}) {
   static_assert(BitmapCapacity > 0 && BitmapCapacity <= 256);
   constexpr int PrepareWarps = T / 32;
   constexpr int BitmapWords = (BitmapCapacity + T - 1) / T;
@@ -402,9 +415,16 @@ __device__ __forceinline__ void prepare(const int* regions,
   const int group = logical_group;
   const int base = (group / heads) * Q;
   const int head = group % heads;
+  auto valid_region_page = [&](int region) -> bool {
+    if constexpr (!Paged) return true;
+    if (region < 0) return false;
+    const int64_t lp = (int64_t(region) << 3) >> paged.page_shift;
+    const int pp = paged.pages[lp * paged.pt_stride];
+    return pp >= 0 && pp < paged.num_pages;
+  };
   int horizons[Q];
   int slots[Q] = {};
-  bool dense_candidate = true;
+  bool dense_candidate = !Paged || paged.page_size >= K;
   DSA_FP8_UNROLL
   for (int q = 0; q < Q; ++q) {
     const int64_t pos = base + q < q_len ? positions[base + q] : -1;
@@ -421,13 +441,15 @@ __device__ __forceinline__ void prepare(const int* regions,
       const int limit = horizons[q] >= 0 ? horizons[q] / 8 : -1;
       if (base + q < q_len) {
         for (int i = tid; i < width; i += T) {
-          const int region = regions[int64_t(base + q) * rq + head * rh + i];
+          const int64_t region =
+              int64_t(regions[int64_t(base + q) * rq + head * rh + i]);
           if (i < limit)
-            mismatch |= region != i;
+            mismatch |= region != i || !valid_region_page(int(region));
           else if (limit >= 0 && i == width - 1)
-            mismatch |= region != limit;
+            mismatch |= region != limit || !valid_region_page(int(region));
           else
-            mismatch |= region >= 0 && region <= limit;
+            mismatch |= region >= 0 && region <= limit &&
+                        valid_region_page(int(region));
         }
       }
     }
@@ -474,35 +496,44 @@ __device__ __forceinline__ void prepare(const int* regions,
   const int own_limit = own_horizon < 0 ? -1 : own_horizon / 8;
   int own_slots = 0;
   if (base + own_query < q_len && own_limit >= 0) {
-    const int* row = regions + int64_t(base + own_query) * rq + head * rh;
-    auto insert_region = [&](int region) {
-      if (region >= 0 && region <= own_limit) {
+    const RegionIdx* row =
+        regions + int64_t(base + own_query) * rq + head * rh;
+    auto insert_region = [&](int64_t region) {
+      if (region >= 0 && region <= own_limit &&
+          valid_region_page(int(region))) {
+        const int r32 = int(region);
         ++own_slots;
-        const unsigned bit = 1u << (region & 31);
-        if (atomicOr(&bitmap[own_query][region >> 5], bit) & bit)
+        const unsigned bit = 1u << (r32 & 31);
+        if (atomicOr(&bitmap[own_query][r32 >> 5], bit) & bit)
           atomicExch(&duplicate, 1);
       }
     };
-    // Query/head strides and a tensor's storage offset need only preserve
-    // int32 alignment. Peel up to3 entries before a legal uint4 load.
-    const int prefix = min(width, int((16 - (uintptr_t(row) & 15)) & 15) / 4);
-    const int vectors = (width - prefix) / 4;
-    const int tail = prefix + vectors * 4;
-    if (query_lane < prefix) {
-      const int region = row[query_lane];
-      insert_region(region);
-    }
-    for (int i = query_lane; i < vectors; i += QueryThreads) {
-      const auto* source = reinterpret_cast<const uint4*>(row + prefix + i * 4);
-      const uint4 data = *source;
-      insert_region(int(data.x));
-      insert_region(int(data.y));
-      insert_region(int(data.z));
-      insert_region(int(data.w));
-    }
-    if (tail + query_lane < width) {
-      const int region = row[tail + query_lane];
-      insert_region(region);
+    if constexpr (sizeof(RegionIdx) == 4) {
+      // Query/head strides and a tensor's storage offset need only preserve
+      // int32 alignment. Peel up to 3 entries before a legal uint4 load.
+      const int prefix =
+          min(width, int((16 - (uintptr_t(row) & 15)) & 15) / 4);
+      const int vectors = (width - prefix) / 4;
+      const int tail = prefix + vectors * 4;
+      if (query_lane < prefix) {
+        insert_region(int64_t(row[query_lane]));
+      }
+      for (int i = query_lane; i < vectors; i += QueryThreads) {
+        const auto* source =
+            reinterpret_cast<const uint4*>(row + prefix + i * 4);
+        const uint4 data = *source;
+        insert_region(int64_t(int(data.x)));
+        insert_region(int64_t(int(data.y)));
+        insert_region(int64_t(int(data.z)));
+        insert_region(int64_t(int(data.w)));
+      }
+      if (tail + query_lane < width) {
+        insert_region(int64_t(row[tail + query_lane]));
+      }
+    } else {
+      for (int i = query_lane; i < width; i += QueryThreads) {
+        insert_region(int64_t(row[i]));
+      }
     }
   }
   DSA_FP8_UNROLL
@@ -570,6 +601,7 @@ __device__ __forceinline__ void prepare(const int* regions,
     max_live = max(max_live, unique_sum);
     visible_lists |= int(valid == width) << q;
     complete_history &=
+        (!Paged || paged.page_size >= K) &&
         unique_sum == (horizons[q] >= 0 ? horizons[q] / 8 + 1 : 0);
   }
   // Reuse when Q4 reduces K/V traffic compared with two Q2 unions.
@@ -646,13 +678,14 @@ __global__ void prepare_standalone(const int* regions, const int64_t* positions,
 
 // Eligibility belongs to each query group. The FP32 consumer retains list
 // multiplicity for groups that cannot safely share K/V.
-template <bool BF16, bool Dense>
+template <bool BF16, bool Dense, bool Paged = false>
 __device__ __forceinline__ void prefill(
     const void* query, const E4M3* key, const E4M3* value, const int* info,
     const PackedWord* packed, const int64_t* positions, __ppu_bfloat16* out,
     int q_len, int kv_len, int heads, int groups, int width, int64_t qt,
     int64_t qh, int64_t kt, int64_t kh, int64_t vt, int64_t vh, float inv_q,
-    float scale_log2, float v_scale, int logical_group) {
+    float scale_log2, float v_scale, int logical_group,
+    PagedKVView paged = {}) {
   constexpr bool RegionLayout = !Dense;
   // Descending causal horizons put long dense tasks first. This changes
   // block assignment only; every group keeps its own masks and output.
@@ -769,19 +802,58 @@ __device__ __forceinline__ void prefill(
     // With explicit zero metadata, redirect padding past the source extent.
     // AIU padz still writes eight zero rows, while its bounds stay invariant.
     if constexpr (Dense) {
-      // All K64 rows are contiguous. One full192-channel slab descriptor
-      // per operand replaces eight region descriptors.
-      if (region == 0)
-        aiu_region<K>(sk + stage * KStageBytes, key + head * kh, kv_len,
-                      tile * K, kt);
-      if (region == 1)
-        aiu_region<K>(sv + stage * VStageBytes, value + head * vh, kv_len,
-                      tile * K, vt);
+      if constexpr (Paged) {
+        const int t0 = DSA_FP8_UNIF(tile * K);
+        const int lp = DSA_FP8_UNIF(t0 >> paged.page_shift);
+        const int in_page = DSA_FP8_UNIF(t0 & paged.page_mask);
+        const int pp = DSA_FP8_UNIF(
+            t0 < kv_len ? paged.pages[int64_t(lp) * paged.pt_stride] : -1);
+        const bool ok = pp >= 0 && pp < paged.num_pages;
+        const E4M3* pbase =
+            paged.cache + (ok ? int64_t(pp) : 0) * paged.page_stride +
+            head * paged.head_stride;
+        const int prows = DSA_FP8_UNIF(
+            ok ? min(paged.page_size, kv_len - (lp << paged.page_shift)) : 0);
+        const int srow = DSA_FP8_UNIF(ok ? in_page : prows);
+        if (region == 0)
+          aiu_region<K>(sk + stage * KStageBytes, pbase, prows, srow,
+                        paged.token_stride);
+        if (region == 1)
+          aiu_region<K>(sv + stage * VStageBytes, pbase + D, prows, srow,
+                        paged.token_stride);
+      } else {
+        // All K64 rows are contiguous. One full192-channel slab descriptor
+        // per operand replaces eight region descriptors.
+        if (region == 0)
+          aiu_region<K>(sk + stage * KStageBytes, key + head * kh, kv_len,
+                        tile * K, kt);
+        if (region == 1)
+          aiu_region<K>(sv + stage * VStageBytes, value + head * vh, kv_len,
+                        tile * K, vt);
+      }
     } else {
-      aiu_region(sk + stage * KStageBytes + region * (8 * D), key + head * kh,
-                 kv_len, token, kt);
-      aiu_region(sv + stage * VStageBytes + region * (8 * D), value + head * vh,
-                 kv_len, token, vt);
+      if constexpr (Paged) {
+        const int lp = DSA_FP8_UNIF(token >> paged.page_shift);
+        const int in_page = DSA_FP8_UNIF(token & paged.page_mask);
+        const int pp = DSA_FP8_UNIF(
+            token < kv_len ? paged.pages[int64_t(lp) * paged.pt_stride] : -1);
+        const bool ok = pp >= 0 && pp < paged.num_pages;
+        const E4M3* pbase =
+            paged.cache + (ok ? int64_t(pp) : 0) * paged.page_stride +
+            head * paged.head_stride;
+        const int prows = DSA_FP8_UNIF(
+            ok ? min(paged.page_size, kv_len - (lp << paged.page_shift)) : 0);
+        const int srow = DSA_FP8_UNIF(ok ? in_page : prows);
+        aiu_region(sk + stage * KStageBytes + region * (8 * D), pbase, prows,
+                   srow, paged.token_stride);
+        aiu_region(sv + stage * VStageBytes + region * (8 * D), pbase + D,
+                   prows, srow, paged.token_stride);
+      } else {
+        aiu_region(sk + stage * KStageBytes + region * (8 * D), key + head * kh,
+                   kv_len, token, kt);
+        aiu_region(sv + stage * VStageBytes + region * (8 * D),
+                   value + head * vh, kv_len, token, vt);
+      }
     }
     if (!lane) mask[stage * K + region] = int(word);
   };
@@ -1044,6 +1116,29 @@ __global__ __launch_bounds__(ConsumerThreads, 4) void prefill_mixed(
                          kv_len, heads, groups, width, qt, qh, kt, kh, vt, vh,
                          inv_q, scale_log2, v_scale, group);
 }
+
+template <bool BF16>
+__global__ __launch_bounds__(ConsumerThreads) void prefill_mixed_paged(
+    const void* query, PagedKVView paged, const int* info,
+    const PackedWord* packed, const int64_t* positions, __ppu_bfloat16* out,
+    int q_len, int kv_len, int heads, int groups, int width, int64_t qt,
+    int64_t qh, float inv_q, float scale_log2, float v_scale,
+    const int* nan_flag) {
+  if (DSA_FP8_UNIF(*nan_flag)) return;
+  const int group = int(blockIdx.x);
+  const int mode = DSA_FP8_UNIF(info[group * 3]);
+  if (!(mode & 1)) return;
+  if (mode & 2)
+    prefill<BF16, true, true>(query, nullptr, nullptr, info, packed, positions,
+                              out, q_len, kv_len, heads, groups, width, qt, qh,
+                              0, 0, 0, 0, inv_q, scale_log2, v_scale, group,
+                              paged);
+  else
+    prefill<BF16, false, true>(query, nullptr, nullptr, info, packed, positions,
+                               out, q_len, kv_len, heads, groups, width, qt, qh,
+                               0, 0, 0, 0, inv_q, scale_log2, v_scale, group,
+                               paged);
+}
 }  // namespace step5_dsa_fp8::reuse
 
 namespace step5_dsa_fp8 {
@@ -1129,10 +1224,9 @@ __global__ void preprocess_joint(
   }
 }
 
-__global__ void check_fp8_nan(const E4M3* k, const E4M3* v, int rows, int heads,
-                              int64_t kt, int64_t kh, int64_t vt, int64_t vh,
-                              int* flag) {
-  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+__device__ __forceinline__ void check_fp8_nan_fragment(
+    const E4M3* k, const E4M3* v, int rows, int heads, int64_t kt, int64_t kh,
+    int64_t vt, int64_t vh, int* flag, int64_t i) {
   if (i >= int64_t(rows) * heads * (Dim / 16)) return;
   const int d = i % (Dim / 16) * 16;
   const int h = (i / (Dim / 16)) % heads;
@@ -1152,21 +1246,96 @@ __global__ void check_fp8_nan(const E4M3* k, const E4M3* v, int rows, int heads,
   if (bad) atomicExch(flag, 1);
 }
 
+__global__ void check_fp8_nan(const E4M3* k, const E4M3* v, int rows, int heads,
+                              int64_t kt, int64_t kh, int64_t vt, int64_t vh,
+                              int* flag) {
+  check_fp8_nan_fragment(k, v, rows, heads, kt, kh, vt, vh, flag,
+                         int64_t(blockIdx.x) * blockDim.x + threadIdx.x);
+}
+
+template <int BitmapCapacity>
+__global__ void preprocess_fp8_joint(
+    const E4M3* k, const E4M3* v, int rows, int heads, int64_t kt, int64_t kh,
+    int64_t vt, int64_t vh, int* nan_flag, const int* regions,
+    const int64_t* positions, int* info, reuse::PackedWord* packed, int q_len,
+    int width, int64_t rq, int64_t rh, int query_groups) {
+  const int bid = int(blockIdx.x);
+  if (bid < query_groups) {
+    reuse::prepare<BitmapCapacity>(regions, positions, info, packed, q_len,
+                                   rows, heads, width, rq, rh, bid);
+  } else {
+    const int block = bid - query_groups;
+    check_fp8_nan_fragment(k, v, rows, heads, kt, kh, vt, vh, nan_flag,
+                           int64_t(block) * blockDim.x + threadIdx.x);
+  }
+}
+
+__device__ __forceinline__ void check_fp8_nan_paged_fragment(
+    PagedKVView paged, int rows, int heads, int* flag, int64_t i) {
+  if (i >= int64_t(rows) * heads * (Dim / 16)) return;
+  const int d = i % (Dim / 16) * 16;
+  const int h = (i / (Dim / 16)) % heads;
+  const int t = i / (Dim / 16) / heads;
+  const int lp = t >> paged.page_shift;
+  const int pp = paged.pages[int64_t(lp) * paged.pt_stride];
+  if (pp < 0 || pp >= paged.num_pages) return;
+  const E4M3* base = paged.cache + int64_t(pp) * paged.page_stride +
+                     h * paged.head_stride +
+                     int64_t(t & paged.page_mask) * paged.token_stride + d;
+  const auto a = *reinterpret_cast<const Vec16*>(base);
+  const auto b = *reinterpret_cast<const Vec16*>(base + Dim);
+  bool bad = false;
+  DSA_FP8_UNROLL
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t x = (a.words[j] & 0x7f7f7f7f) ^ 0x7f7f7f7f;
+    const uint32_t y = (b.words[j] & 0x7f7f7f7f) ^ 0x7f7f7f7f;
+    bad |= ((x - 0x01010101) & ~x & 0x80808080) != 0 ||
+           ((y - 0x01010101) & ~y & 0x80808080) != 0;
+  }
+  if (bad) atomicExch(flag, 1);
+}
+
+__global__ void check_fp8_nan_paged(PagedKVView paged, int rows, int heads,
+                                    int* flag) {
+  check_fp8_nan_paged_fragment(paged, rows, heads, flag,
+                               int64_t(blockIdx.x) * blockDim.x + threadIdx.x);
+}
+
+template <int BitmapCapacity, typename RegionIdx = int>
+__global__ void preprocess_fp8_paged_joint(
+    PagedKVView paged, int rows, int heads, int* nan_flag,
+    const RegionIdx* regions, const int64_t* positions, int* info,
+    reuse::PackedWord* packed, int q_len, int width, int64_t rq, int64_t rh,
+    int query_groups) {
+  const int bid = int(blockIdx.x);
+  if (bid < query_groups) {
+    reuse::prepare<BitmapCapacity, true, RegionIdx>(
+        regions, positions, info, packed, q_len, rows, heads, width, rq, rh,
+        bid, paged);
+  } else {
+    const int block = bid - query_groups;
+    check_fp8_nan_paged_fragment(paged, rows, heads, nan_flag,
+                                 int64_t(block) * blockDim.x + threadIdx.x);
+  }
+}
+
 // Q's staging storage is reclaimed by the first K stage after register loading.
 constexpr int QBytes = Heads * Dim, KVBytes = Keys * Dim, PBytes = Heads * Keys;
 template <int Stages>
 constexpr int SharedBytes =
     2 * Stages * KVBytes + PBytes + (Stages == 1 ? QBytes : 0) +
     Stages * Keys * sizeof(int) + 10 * Heads * sizeof(float);
-template <int RegionBlock, bool QueryBF16, bool Split, bool KVBF16, int Stages>
+template <int RegionBlock, bool QueryBF16, bool Split, bool KVBF16, int Stages,
+          bool Paged = false, typename RegionIdx = int>
 __global__ __launch_bounds__(Threads) void prefill(
-    const void* query, const E4M3* key, const E4M3* value, const int* regions,
-    const int64_t* positions, __ppu_bfloat16* out, int kv_heads, int groups,
-    int region_k, int kv_len, int64_t qt, int64_t qh, int64_t kt, int64_t kh,
-    int64_t vt, int64_t vh, int64_t rt, int64_t rh, float inv_q,
-    float scale_log2, float v_scale, float* partial, float* partial_lse,
-    int splits, float inv_k, float inv_v, const int* reuse_info, int q_len,
-    const int* reuse_nan_flag = nullptr) {
+    const void* query, const E4M3* key, const E4M3* value,
+    const RegionIdx* regions, const int64_t* positions, __ppu_bfloat16* out,
+    int kv_heads, int groups, int region_k, int kv_len, int64_t qt, int64_t qh,
+    int64_t kt, int64_t kh, int64_t vt, int64_t vh, int64_t rt, int64_t rh,
+    float inv_q, float scale_log2, float v_scale, float* partial,
+    float* partial_lse, int splits, float inv_k, float inv_v,
+    const int* reuse_info, int q_len, const int* reuse_nan_flag = nullptr,
+    PagedKVView paged = {}) {
   extern __shared__ __align__(128) char storage[];
   E4M3* sk = reinterpret_cast<E4M3*>(storage);
   E4M3 *sv = sk + Stages * KVBytes, *sp = sv + Stages * KVBytes;
@@ -1238,8 +1407,17 @@ __global__ __launch_bounds__(Threads) void prefill(
           for (int i = 0; i < Keys / RegionBlock; ++i) {
             const int slot =
                 (candidate + first_tile) * (Keys / RegionBlock) + i;
-            const int region = slot < region_k ? regions[slot] : -1;
-            live |= region >= 0 && int64_t(region) * RegionBlock <= horizon;
+            const int64_t region =
+                slot < region_k ? int64_t(regions[slot]) : -1;
+            bool ok = region >= 0 && region <= horizon / RegionBlock;
+            if constexpr (Paged) {
+              if (ok) {
+                const int lp = int((region * RegionBlock) >> paged.page_shift);
+                const int pp = paged.pages[int64_t(lp) * paged.pt_stride];
+                ok = pp >= 0 && pp < paged.num_pages;
+              }
+            }
+            live |= ok;
           }
         }
         const unsigned ballot = __ballot_sync(0xffffffffu, live);
@@ -1317,15 +1495,31 @@ __global__ __launch_bounds__(Threads) void prefill(
             (all_live ? tile + first_tile : DSA_FP8_UNIF(live_tiles[tile])) *
                 Keys +
             row;
-        const int region =
-            slot / RegionBlock < region_k ? regions[slot / RegionBlock] : -1;
+        const int64_t region =
+            slot / RegionBlock < region_k ? int64_t(regions[slot / RegionBlock])
+                                          : -1;
+        const bool in_range = region >= 0 && region <= horizon / RegionBlock;
         const int64_t absolute =
-            int64_t(region) * RegionBlock + slot % RegionBlock;
-        const bool valid = region >= 0 && absolute >= 0 && absolute <= horizon;
+            in_range ? region * RegionBlock + slot % RegionBlock : -1;
+        bool valid = in_range && absolute >= 0 && absolute <= horizon;
         const int safe = valid ? int(absolute) : 0;
+        const E4M3* ksrc = nullptr;
+        const E4M3* vsrc = nullptr;
+        if constexpr (Paged) {
+          const int lp = safe >> paged.page_shift;
+          const int pp =
+              valid ? paged.pages[int64_t(lp) * paged.pt_stride] : -1;
+          valid = valid && pp >= 0 && pp < paged.num_pages;
+          const int safe_pp = valid ? pp : 0;
+          ksrc = paged.cache + int64_t(safe_pp) * paged.page_stride +
+                 head * paged.head_stride +
+                 int64_t(safe & paged.page_mask) * paged.token_stride + col;
+          vsrc = ksrc + Dim;
+        } else {
+          ksrc = key + int64_t(safe) * kt + head * kh + col;
+          vsrc = value + int64_t(safe) * vt + head * vh + col;
+        }
         if (tid % GatherLanes == 0) ids[stage * Keys + row] = valid ? safe : -1;
-        const auto* ksrc = key + int64_t(safe) * kt + head * kh + col;
-        const auto* vsrc = value + int64_t(safe) * vt + head * vh + col;
         DSA_FP8_UNROLL
         for (int slab = 0;
              slab < (Dim + GatherLanes * 16 - 1) / (GatherLanes * 16); ++slab) {
@@ -1656,16 +1850,19 @@ at::Tensor forward(const at::Tensor& q, const at::Tensor& k,
     kt = vt = k.size(1) * Dim;
     kh = vh = Dim;
   }
-  if (try_reuse && k.scalar_type() == at::kFloat8_e4m3fn)
-    check_fp8_nan<<<(kv_len * k.size(1) * (Dim / 16) + 255) / 256, 256, 0,
-                    stream>>>(kp, vp, kv_len, k.size(1), kt, kh, vt, vh,
-                              nan_pointer);
   const int tiles = (regions.size(2) * block + Keys - 1) / Keys;
   int splits = 1;
   while (tasks < props->multiProcessorCount && splits < 32 &&
          splits * 2 <= tiles / 2 &&
          tasks * splits < 2 * props->multiProcessorCount)
     splits *= 2;
+  const bool fp8_joint_preprocess =
+      try_reuse && splits == 1 && k.scalar_type() == at::kFloat8_e4m3fn;
+  if (try_reuse && k.scalar_type() == at::kFloat8_e4m3fn &&
+      !fp8_joint_preprocess)
+    check_fp8_nan<<<(kv_len * k.size(1) * (Dim / 16) + 255) / 256, 256, 0,
+                    stream>>>(kp, vp, kv_len, k.size(1), kt, kh, vt, vh,
+                              nan_pointer);
   at::Tensor partial, partial_lse;
   if (splits > 1) {
     partial = at::empty({tasks, splits, q.size(1) / k.size(1), Dim},
@@ -1704,6 +1901,17 @@ at::Tensor forward(const at::Tensor& q, const at::Tensor& k,
                 k.stride(1), v.stride(0), v.stride(1), float(1.0 / k_scale),
                 float(1.0 / v_scale), nan_pointer, regions.data_ptr<int>(),
                 positions.data_ptr<int64_t>(), reuse_info.data_ptr<int>(),
+                reuse_regions.data_ptr<reuse::PackedWord>(), q.size(0),
+                regions.size(2), regions.stride(0), regions.stride(1),
+                query_groups);
+      } else if (fp8_joint_preprocess) {
+        const int nan_blocks =
+            int((int64_t(kv_len) * k.size(1) * (Dim / 16) + 127) / 128);
+        preprocess_fp8_joint<decltype(capacity)::value>
+            <<<query_groups + nan_blocks, 128, 0, stream>>>(
+                kp, vp, kv_len, k.size(1), kt, kh, vt, vh, nan_pointer,
+                regions.data_ptr<int>(), positions.data_ptr<int64_t>(),
+                reuse_info.data_ptr<int>(),
                 reuse_regions.data_ptr<reuse::PackedWord>(), q.size(0),
                 regions.size(2), regions.stride(0), regions.stride(1),
                 query_groups);
@@ -1838,6 +2046,279 @@ at::Tensor forward(const at::Tensor& q, const at::Tensor& k,
   step5_runtime::check(hggcGetLastError());
   return output;
 }
+
+at::Tensor forward_paged(const at::Tensor& q, const at::Tensor& kv_cache,
+                         const at::Tensor& pages, const at::Tensor& regions,
+                         const at::Tensor& positions, int64_t block,
+                         int64_t kv_len, double scale, double q_scale,
+                         double k_scale, double v_scale,
+                         const std::optional<at::Tensor>& out) {
+  step5_dsa::check_devices(q, {kv_cache, pages, regions, positions});
+  const c10::cuda::CUDAGuard guard(q.device());
+  const auto* props = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(props->major == 8 && props->minor == 9,
+              "sparse GQA FP8 paged requires PPU0015/ZW-M890P");
+  for (const auto& t : {q, kv_cache, pages, regions, positions}) {
+    for (auto s : t.sizes())
+      TORCH_CHECK(s <= INT_MAX, "sparse GQA FP8 paged: shape too large");
+  }
+  TORCH_CHECK(block == 8,
+              "sparse GQA FP8 paged: only region_block_size == 8 is supported");
+  TORCH_CHECK(q.dim() == 3 && q.size(2) == Dim,
+              "sparse GQA FP8 paged expects D192 Q");
+  TORCH_CHECK(kv_cache.dim() == 4 && kv_cache.size(3) == 2 * Dim,
+              "sparse GQA FP8 paged expects 4D interleaved [P, Hkv, B, 2*192] cache");
+  const int64_t kv_heads = kv_cache.size(1);
+  const int64_t page_size = kv_cache.size(2);
+  TORCH_CHECK(page_size >= 8 && (page_size & (page_size - 1)) == 0,
+              "sparse GQA FP8 paged: page_size must be a power of 2 >= 8");
+  TORCH_CHECK(kv_heads > 0 &&
+                  (q.size(1) == 8 * kv_heads || q.size(1) == 16 * kv_heads),
+              "sparse GQA FP8 paged expects GQA8 or GQA16");
+  TORCH_CHECK(
+      q.scalar_type() == at::kBFloat16 || q.scalar_type() == at::kFloat8_e4m3fn,
+      "sparse GQA FP8 paged: Q must be BF16 or E4M3");
+  TORCH_CHECK(kv_cache.scalar_type() == at::kFloat8_e4m3fn ||
+                  kv_cache.scalar_type() == at::kByte,
+              "sparse GQA FP8 paged: kv_cache must be E4M3 or uint8");
+  TORCH_CHECK(pages.dim() == 1 && pages.scalar_type() == at::kInt &&
+                  pages.stride(0) >= 0,
+              "sparse GQA FP8 paged: pages must be 1D non-negative-stride int32");
+  TORCH_CHECK(regions.dim() == 3 && regions.size(0) == q.size(0) &&
+                  regions.size(1) == kv_heads && regions.size(2) <= 1024 &&
+                  (regions.scalar_type() == at::kInt ||
+                   regions.scalar_type() == at::kLong) &&
+                  regions.stride(2) == 1 && regions.stride(0) >= 0 &&
+                  regions.stride(1) >= 0,
+              "sparse GQA FP8 paged: regions must match [Q, Hkv, <=1024] "
+              "int32/int64");
+  TORCH_CHECK(positions.dim() == 1 && positions.size(0) == q.size(0) &&
+                  positions.scalar_type() == at::kLong &&
+                  positions.is_contiguous(),
+              "sparse GQA FP8 paged: positions must be contiguous [Q] int64");
+  TORCH_CHECK(kv_len >= 0 && kv_len <= INT_MAX,
+              "sparse GQA FP8 paged: invalid kv_seq_len");
+  for (double x :
+       {scale, q_scale, k_scale, v_scale, 1.0 / q_scale, 1.0 / k_scale,
+        1.0 / v_scale, scale * q_scale * k_scale * 1.4426950408889634})
+    TORCH_CHECK(std::isfinite(x) && x >= std::numeric_limits<float>::min() &&
+                    x <= std::numeric_limits<float>::max(),
+                "sparse GQA FP8 paged: scale out of positive finite float range");
+  if (kv_len > 0) {
+    TORCH_CHECK(pages.size(0) >= (kv_len + page_size - 1) / page_size,
+                "sparse GQA FP8 paged: pages shorter than kv_seq_len");
+  }
+  TORCH_CHECK(q.stride(2) == 1 && q.stride(0) >= 0 && q.stride(1) >= 0 &&
+                  q.stride(0) % 16 == 0 && q.stride(1) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0,
+              "sparse GQA FP8 paged: Q rows must be dense and 16-byte aligned");
+  TORCH_CHECK(kv_cache.stride(3) == 1 && kv_cache.stride(0) >= 0 &&
+                  kv_cache.stride(1) >= 0 && kv_cache.stride(2) >= 0 &&
+                  kv_cache.stride(0) % 16 == 0 &&
+                  kv_cache.stride(1) % 16 == 0 &&
+                  kv_cache.stride(2) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) % 16 == 0,
+              "sparse GQA FP8 paged: kv_cache must be 16-byte aligned");
+  auto output = out.has_value()
+                    ? *out
+                    : at::empty(q.sizes(), q.options().dtype(at::kBFloat16));
+  TORCH_CHECK(output.device() == q.device() &&
+                  output.scalar_type() == at::kBFloat16 &&
+                  output.sizes() == q.sizes() && output.is_contiguous() &&
+                  reinterpret_cast<uintptr_t>(output.data_ptr()) % 4 == 0,
+              "sparse GQA FP8 paged: output must be contiguous BF16 matching Q");
+  step5_dsa::check_output(output, {q, kv_cache, pages, regions, positions});
+  if (q.size(0) == 0 || kv_len == 0 || regions.size(2) == 0) {
+    output.zero_();
+    return output;
+  }
+  step5_dsa::check_int32(
+      {q.size(0) * kv_heads, kv_len * kv_heads * (Dim / 16)});
+  const auto stream = get_current_cuda_stream(q.get_device());
+  const int tasks = q.size(0) * kv_heads;
+  PagedKVView paged{};
+  paged.cache = reinterpret_cast<const E4M3*>(kv_cache.data_ptr());
+  paged.pages = pages.data_ptr<int32_t>();
+  paged.page_stride = kv_cache.stride(0);
+  paged.head_stride = kv_cache.stride(1);
+  paged.token_stride = kv_cache.stride(2);
+  paged.pt_stride = pages.stride(0);
+  paged.page_size = int(page_size);
+  paged.page_shift = __builtin_ctz(unsigned(page_size));
+  paged.page_mask = int(page_size - 1);
+  paged.num_pages = int(kv_cache.size(0));
+
+  const bool regions_i64 = regions.scalar_type() == at::kLong;
+  const auto int_opts = regions.options().dtype(at::kInt);
+  const bool try_reuse = kv_len <= 65536 && regions.size(2) <= 513 &&
+                         q.size(0) >= 128;
+  at::Tensor nan_flag;
+  int* nan_pointer = nullptr;
+  if (try_reuse) {
+    nan_flag = at::zeros({1}, int_opts);
+    nan_pointer = nan_flag.data_ptr<int>();
+  }
+  const int tiles = (regions.size(2) * 8 + Keys - 1) / Keys;
+  int splits = 1;
+  while (tasks < props->multiProcessorCount && splits < 32 &&
+         splits * 2 <= tiles / 2 &&
+         tasks * splits < 2 * props->multiProcessorCount)
+    splits *= 2;
+  const bool fp8_joint_preprocess = try_reuse && splits == 1;
+  if (try_reuse && !fp8_joint_preprocess) {
+    check_fp8_nan_paged<<<(kv_len * kv_heads * (Dim / 16) + 255) / 256, 256, 0,
+                          stream>>>(paged, int(kv_len), int(kv_heads),
+                                    nan_pointer);
+  }
+  at::Tensor partial, partial_lse;
+  if (splits > 1) {
+    partial = at::empty({tasks, splits, q.size(1) / kv_heads, Dim},
+                        q.options().dtype(at::kFloat));
+    partial_lse = at::empty({tasks, splits, q.size(1) / kv_heads},
+                            q.options().dtype(at::kFloat));
+  }
+  const bool single_stage =
+      (kv_heads == 1 && tasks >= 8 * props->multiProcessorCount) ||
+      q.size(0) >= 512;
+  const bool head_major = q.size(0) >= 512 && kv_heads > 1 && kv_heads <= 65535;
+  const dim3 grid =
+      head_major ? dim3(q.size(0), 1, kv_heads) : dim3(tasks, splits);
+  at::Tensor reuse_info, reuse_regions;
+  const int* reuse_flags = nullptr;
+  if (try_reuse && splits == 1) {
+    const int query_groups = (q.size(0) + reuse::Q - 1) / reuse::Q * kv_heads;
+    const int reuse_grid = query_groups;
+    reuse_info = at::empty({3 * query_groups}, int_opts);
+    reuse_regions =
+        at::empty({query_groups, reuse::packed_capacity(regions.size(2))},
+                  int_opts);
+    const int nan_blocks =
+        int((int64_t(kv_len) * kv_heads * (Dim / 16) + 127) / 128);
+    auto launch_prepare = [&](auto capacity) {
+      if (regions_i64) {
+        preprocess_fp8_paged_joint<decltype(capacity)::value, int64_t>
+            <<<query_groups + nan_blocks, 128, 0, stream>>>(
+                paged, int(kv_len), int(kv_heads), nan_pointer,
+                regions.data_ptr<int64_t>(), positions.data_ptr<int64_t>(),
+                reuse_info.data_ptr<int>(),
+                reuse_regions.data_ptr<reuse::PackedWord>(), int(q.size(0)),
+                int(regions.size(2)), regions.stride(0), regions.stride(1),
+                query_groups);
+      } else {
+        preprocess_fp8_paged_joint<decltype(capacity)::value, int>
+            <<<query_groups + nan_blocks, 128, 0, stream>>>(
+                paged, int(kv_len), int(kv_heads), nan_pointer,
+                regions.data_ptr<int>(), positions.data_ptr<int64_t>(),
+                reuse_info.data_ptr<int>(),
+                reuse_regions.data_ptr<reuse::PackedWord>(), int(q.size(0)),
+                int(regions.size(2)), regions.stride(0), regions.stride(1),
+                query_groups);
+      }
+    };
+    if (kv_len <= 8192)
+      launch_prepare(std::integral_constant<int, 32>{});
+    else if (kv_len <= 16384)
+      launch_prepare(std::integral_constant<int, 64>{});
+    else if (kv_len <= 32768)
+      launch_prepare(std::integral_constant<int, 128>{});
+    else
+      launch_prepare(std::integral_constant<int, 256>{});
+    reuse_flags = reuse_info.data_ptr<int>();
+#define LAUNCH_REUSE_PAGED(BF)                                                 \
+  do {                                                                         \
+    TORCH_CHECK(                                                               \
+        hggcFuncSetAttribute(reuse::prefill_mixed_paged<BF>,                   \
+                             hggcFuncAttributeMaxDynamicSharedMemorySize,      \
+                             reuse::SharedBytes) == hggcSuccess,               \
+        "sparse GQA FP8 paged: reuse shared memory failed");                   \
+    reuse::prefill_mixed_paged<BF>                                             \
+        <<<reuse_grid, reuse::ConsumerThreads, reuse::SharedBytes, stream>>>(  \
+            q.data_ptr(), paged, reuse_flags,                                  \
+            reuse_regions.data_ptr<reuse::PackedWord>(),                       \
+            positions.data_ptr<int64_t>(),                                     \
+            reinterpret_cast<__ppu_bfloat16*>(output.data_ptr()),              \
+            int(q.size(0)), int(kv_len), int(kv_heads),                        \
+            int(q.size(1) / kv_heads), int(regions.size(2)), q.stride(0),      \
+            q.stride(1), float(1.0 / q_scale),                                 \
+            float(scale * q_scale * k_scale * 1.4426950408889634),             \
+            float(v_scale), nan_pointer);                                      \
+  } while (0)
+    if (q.scalar_type() == at::kBFloat16) {
+      LAUNCH_REUSE_PAGED(true);
+    } else {
+      LAUNCH_REUSE_PAGED(false);
+    }
+#undef LAUNCH_REUSE_PAGED
+  }
+  dim3 fallback_grid = grid;
+  if (reuse_flags && splits == 1 && q.size(0) >= 1024)
+    fallback_grid.x = (q.size(0) + 8 - 1) / 8 * (grid.z > 1 ? 1 : kv_heads);
+#define LAUNCH_PAGED_TYPED(BF, SPLIT, STAGES, RTYPE)                           \
+  do {                                                                         \
+    TORCH_CHECK(                                                               \
+        hggcFuncSetAttribute(prefill<8, BF, SPLIT, false, STAGES, true, RTYPE>,\
+                             hggcFuncAttributeMaxDynamicSharedMemorySize,      \
+                             SharedBytes<STAGES>) == hggcSuccess,              \
+        "sparse GQA FP8 paged: shared memory configuration failed");           \
+    prefill<8, BF, SPLIT, false, STAGES, true, RTYPE>                          \
+        <<<fallback_grid, Threads, SharedBytes<STAGES>, stream>>>(             \
+            q.data_ptr(), nullptr, nullptr, regions.data_ptr<RTYPE>(),         \
+            positions.data_ptr<int64_t>(),                                     \
+            reinterpret_cast<__ppu_bfloat16*>(output.data_ptr()),              \
+            int(kv_heads), int(q.size(1) / kv_heads), int(regions.size(2)),    \
+            int(kv_len), q.stride(0), q.stride(1), 0, 0, 0, 0,                 \
+            regions.stride(0), regions.stride(1), float(1.0 / q_scale),        \
+            float(scale * q_scale * k_scale * 1.4426950408889634),             \
+            float(v_scale), splits > 1 ? partial.data_ptr<float>() : nullptr,  \
+            splits > 1 ? partial_lse.data_ptr<float>() : nullptr, splits,      \
+            float(1.0 / k_scale), float(1.0 / v_scale), reuse_flags,           \
+            int(q.size(0)), nan_pointer, paged);                               \
+  } while (0)
+#define LAUNCH_PAGED(BF, SPLIT, STAGES)                    \
+  do {                                                     \
+    if (regions_i64) {                                     \
+      LAUNCH_PAGED_TYPED(BF, SPLIT, STAGES, int64_t);      \
+    } else {                                               \
+      LAUNCH_PAGED_TYPED(BF, SPLIT, STAGES, int);          \
+    }                                                      \
+  } while (0)
+#define SCHEDULE_PAGED(BF, SPLIT)       \
+  do {                                  \
+    if constexpr (!SPLIT) {             \
+      if (single_stage) {               \
+        LAUNCH_PAGED(BF, SPLIT, 1);     \
+      } else {                          \
+        LAUNCH_PAGED(BF, SPLIT, 2);     \
+      }                                 \
+    } else {                            \
+      LAUNCH_PAGED(BF, SPLIT, 2);       \
+    }                                   \
+  } while (0)
+#define QUERY_PAGED(SPLIT)                  \
+  do {                                      \
+    if (q.scalar_type() == at::kBFloat16) { \
+      SCHEDULE_PAGED(true, SPLIT);          \
+    } else {                                \
+      SCHEDULE_PAGED(false, SPLIT);         \
+    }                                       \
+  } while (0)
+  if (splits > 1) {
+    QUERY_PAGED(true);
+  } else {
+    QUERY_PAGED(false);
+  }
+#undef QUERY_PAGED
+#undef SCHEDULE_PAGED
+#undef LAUNCH_PAGED
+#undef LAUNCH_PAGED_TYPED
+  if (splits > 1)
+    merge_partitions<<<q.size(0) * q.size(1), 128, 0, stream>>>(
+        partial.data_ptr<float>(), partial_lse.data_ptr<float>(),
+        reinterpret_cast<__ppu_bfloat16*>(output.data_ptr()),
+        q.size(1) / kv_heads, splits);
+  step5_runtime::check(hggcGetLastError());
+  return output;
+}
 }  // namespace step5_dsa_fp8
 
 TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
@@ -1847,7 +2328,13 @@ TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
       "q_scale, "
       "float k_scale, float v_scale, Tensor(a!)? out=None"
       ") -> Tensor(a!)");
+  m.def(
+      "step5_dsa_fp8_prefill_paged(Tensor q, Tensor kv_cache, Tensor pages, "
+      "Tensor regions, Tensor positions, int region_block_size, int kv_seq_len, "
+      "float softmax_scale, float q_scale, float k_scale, float v_scale, "
+      "Tensor(a!)? out=None) -> Tensor(a!)");
 }
 TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
   m.impl("step5_dsa_fp8_prefill", &step5_dsa_fp8::forward);
+  m.impl("step5_dsa_fp8_prefill_paged", &step5_dsa_fp8::forward_paged);
 }

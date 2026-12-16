@@ -34,11 +34,11 @@ def compiled_op(kind):
     return _custom_ops.step5_dsa_native_op(kind)
 
 
-def _submit_attention(op, kind, *args):
+def _submit_attention(op, kind, *args, **kwargs):
     from vllm_sail import envs
 
     if not envs.VLLM_SAIL_NVTX_PROFILE:
-        return op(*args)
+        return op(*args, **kwargs)
     from vllm_sail.profiling.step5_sparse import trace_call
 
     decode = kind.startswith("decode")
@@ -72,6 +72,8 @@ def _submit_attention(op, kind, *args):
         )
     )
     values = dict(zip(names, args, strict=False))
+    if kwargs:
+        values.update(kwargs)
     impl = "step5_dsa_native_" + kind
     sm80 = kind.endswith("_sm80")
     branch = "native_sm80" if sm80 else "native_20261110"
@@ -86,7 +88,7 @@ def _submit_attention(op, kind, *args):
             impl,
             branch,
             values,
-            lambda: op(*args),
+            lambda: op(*args, **kwargs),
             scope="kernel",
             pd_type=phase,
         ),
@@ -254,8 +256,13 @@ def plan_reason(metadata, n, lengths, layout, positions, slots, scale):
         or any(b < a for a, b in zip(starts, starts[1:], strict=False))
     ):
         return "request_starts"
-    if layout.quantized or layout.groups < 1:
+    if layout.groups < 1:
         return "layout"
+    if layout.quantized:
+        from vllm_sail import envs
+
+        if not envs.VLLM_SAIL_STEP5_DSA_PREFILL_FP8:
+            return "layout"
     if any(
         not b - a <= int(seq) <= _INT_MAX - 8
         for a, b, seq in zip(starts, starts[1:], lengths, strict=False)
@@ -277,7 +284,10 @@ def _tensor_reason(t, q, dtype, rank, name):
         return name + "_device"
     if t.ndim != rank:
         return name + "_rank"
-    if t.dtype != dtype:
+    if isinstance(dtype, tuple):
+        if t.dtype not in dtype:
+            return name + "_dtype"
+    elif t.dtype != dtype:
         return name + "_dtype"
     if t.layout != torch.strided:
         return name + "_layout"
@@ -300,17 +310,38 @@ def _tensor_capacity_reason(t, name):
     return name + "_address_capacity" if span > (2**63 - 1) // 8 else None
 
 
-def reference_reason(q, cache, regions, table, out, *, width=None, prefill=False):
+def _fp8_cache_dtypes():
+    return tuple(
+        dt
+        for name in ("uint8", "float8_e4m3fn")
+        if (dt := getattr(torch, name, None)) is not None
+    )
+
+
+def reference_reason(
+    q,
+    cache,
+    regions,
+    table,
+    out,
+    *,
+    width=None,
+    prefill=False,
+    allow_fp8_cache=False,
+):
     """Mirror _supports_inputs/supports_paged_attention of 20261110/ppu_sparse.py.
 
     positions is not in the reference public input table; regions=None is only for
     the bind precheck before the selector. Strided CUDA tensors are a precondition
     of the current prebuilt ops; the FP8 Triton fallback is not native support.
     """
+    cache_dtype = (
+        (torch.bfloat16, *_fp8_cache_dtypes()) if allow_fp8_cache else torch.bfloat16
+    )
     tensors = [
         ("query", q, torch.bfloat16, 3),
         ("output", out, torch.bfloat16, 3),
-        ("cache", cache, torch.bfloat16, 4),
+        ("cache", cache, cache_dtype, 4),
         ("table", table, torch.int32, 2),
     ]
     if regions is not None:
@@ -352,13 +383,30 @@ def reference_reason(q, cache, regions, table, out, *, width=None, prefill=False
 
 
 def common_reason(
-    q, cache, regions, table, pos, out, scale, *, width=None, prefill=False
+    q,
+    cache,
+    regions,
+    table,
+    pos,
+    out,
+    scale,
+    *,
+    width=None,
+    prefill=False,
+    allow_fp8_cache=False,
 ):
     """Rejection model: reference admission contract + normalized positions +
     current kernel safety checks.
     """
     reason = reference_reason(
-        q, cache, regions, table, out, width=width, prefill=prefill
+        q,
+        cache,
+        regions,
+        table,
+        out,
+        width=width,
+        prefill=prefill,
+        allow_fp8_cache=allow_fp8_cache,
     )
     if reason:
         return reason
@@ -428,9 +476,19 @@ def prefill_reason(
     query_tile=0,
     *,
     width=None,
+    allow_fp8_cache=False,
 ):
     reason = common_reason(
-        q, cache, regions, table, pos, out, scale, width=width, prefill=True
+        q,
+        cache,
+        regions,
+        table,
+        pos,
+        out,
+        scale,
+        width=width,
+        prefill=True,
+        allow_fp8_cache=allow_fp8_cache,
     )
     if reason:
         return reason
@@ -470,12 +528,44 @@ def prefill_reason(
     return None
 
 
+def _valid_fp8_decode_scale(scale, device):
+    return (
+        isinstance(scale, torch.Tensor)
+        and scale.is_cuda
+        and scale.device == device
+        and scale.dtype == torch.float32
+        and scale.numel() == 1
+    )
+
+
 def decode_reason(
-    q, cache, regions, table, pos, active, out, scale, query_len=1, gate=None
+    q,
+    cache,
+    regions,
+    table,
+    pos,
+    active,
+    out,
+    scale,
+    query_len=1,
+    gate=None,
+    k_scale=None,
+    v_scale=None,
 ):
-    reason = common_reason(q, cache, regions, table, pos, out, scale)
+    fp8_cache = getattr(cache, "dtype", None) in _fp8_cache_dtypes()
+    allow_fp8 = False
+    if fp8_cache and device_reason(q.device) is None:
+        allow_fp8 = decode_op_kind(q.device) != "decode_sm80"
+    reason = common_reason(
+        q, cache, regions, table, pos, out, scale, allow_fp8_cache=allow_fp8
+    )
     if reason:
         return reason
+    if fp8_cache and (
+        not _valid_fp8_decode_scale(k_scale, q.device)
+        or not _valid_fp8_decode_scale(v_scale, q.device)
+    ):
+        return "fp8_kv_scale"
     reason = _tensor_reason(
         active, q, torch.bool, 1, "active"
     ) or _tensor_capacity_reason(active, "active")
@@ -640,6 +730,9 @@ class NativePrefill:
         owners = getattr(self, "owners", None)
         if owners is None:
             return "owners"
+        fp8_kw = (
+            {"allow_fp8_cache": True} if getattr(self, "dispatches_fp8", False) else {}
+        )
         reason = common_reason(
             query,
             cache,
@@ -650,6 +743,7 @@ class NativePrefill:
             self.scale,
             width=self.region_count,
             prefill=True,
+            **fp8_kw,
         )
         if reason:
             return reason
@@ -684,6 +778,7 @@ class NativePrefill:
             self.scale,
             self.query_tile,
             width=self.region_count,
+            **fp8_kw,
         )
         if reason:
             return reason
@@ -742,6 +837,11 @@ class NativePrefill:
                 )
             ):
                 raise ValueError("native chunk inputs do not belong to the bound batch")
+            fp8_kw = (
+                {"allow_fp8_cache": True}
+                if getattr(self, "dispatches_fp8", False)
+                else {}
+            )
             reason = common_reason(
                 query,
                 cache,
@@ -751,6 +851,7 @@ class NativePrefill:
                 output[start:end],
                 self.scale,
                 prefill=True,
+                **fp8_kw,
             )
             if reason:
                 raise ValueError("native selection contract failed: " + reason)
@@ -816,6 +917,11 @@ class NativePrefill:
                     "native finish inputs do not belong to the bound batch"
                 )
             logical = self._bound[2]
+            fp8_kw = (
+                {"allow_fp8_cache": True}
+                if getattr(self, "dispatches_fp8", False)
+                else {}
+            )
             reason = prefill_reason(
                 query,
                 cache,
@@ -828,6 +934,7 @@ class NativePrefill:
                 logical,
                 self.scale,
                 self.query_tile,
+                **fp8_kw,
             )
             if reason:
                 raise ValueError("native batched launch contract failed: " + reason)
@@ -862,9 +969,103 @@ class NativePrefill:
         )
 
 
-def fp8_prefill_request(query, cache, regions, pages, positions, kv_len, scale, out):
-    """Materialize logical K/V from one request's interleaved SAIL pages."""
+def _tensor_version(tensor):
+    try:
+        return tensor._version
+    except (AttributeError, RuntimeError):
+        return None
+
+
+def _resolve_fp8_kv_scale(scale):
+    """Extract a positive finite float scale from a scalar tensor or number.
+
+    Static 1-element CUDA scale tensors with version tracking are cached by
+    ``_version`` on the tensor object so repeated prefill calls avoid a
+    per-layer ``.item()`` DtoH sync. Inference-mode tensors (no ``_version``)
+    bypass caching safely.
+    """
+    if isinstance(scale, torch.Tensor):
+        if scale.numel() != 1 or scale.dtype != torch.float32:
+            return None
+        version = _tensor_version(scale)
+        if version is not None:
+            cached = getattr(scale, "_sail_fp8_scale_cache", None)
+            if cached is not None and cached[0] == version:
+                return cached[1]
+        value = float(scale.item())
+        if not valid_scale(value) or not valid_scale(1.0 / value):
+            return None
+        if version is not None:
+            try:
+                scale._sail_fp8_scale_cache = (version, value)
+            except Exception:
+                pass
+        return value
+    if isinstance(scale, int | float) and not isinstance(scale, bool):
+        value = float(scale)
+    else:
+        return None
+    if not valid_scale(value) or not valid_scale(1.0 / value):
+        return None
+    return value
+
+
+def fp8_prefill_request(
+    query,
+    cache,
+    regions,
+    pages,
+    positions,
+    kv_len,
+    scale,
+    out,
+    *,
+    k_scale=1.0,
+    v_scale=1.0,
+):
+    """Run FP8 prefill for one request, reading paged FP8 KV directly when eligible."""
     from vllm_sail import _custom_ops
+
+    # Direct paged FP8 reads avoid the full KV gather and temporary staging
+    # buffers. On ZW-M890P with interleaved 384B KV pages, this wins for
+    # q_len <= 512 (up to 1.16x); above 512, high KV reuse makes the one-time
+    # 192B planar K/V gather faster overall.
+    if (
+        cache.dtype in _fp8_cache_dtypes()
+        and query.shape[0] <= 512
+        and cache.ndim == 4
+        and cache.shape[1] == 1
+        and cache.shape[2] >= 8
+        and (cache.shape[2] & (cache.shape[2] - 1)) == 0
+        and cache.shape[3] == 384
+        and cache.stride(3) == 1
+        and cache.stride(0) % 16 == 0
+        and cache.stride(1) % 16 == 0
+        and cache.stride(2) % 16 == 0
+        and cache.data_ptr() % 16 == 0
+        and pages.ndim == 1
+        and pages.dtype == torch.int32
+        and regions.ndim == 2
+        and regions.dtype in (torch.int32, torch.int64)
+        and regions.shape[1] <= 1024
+        and regions.stride(1) == 1
+    ):
+        paged_op = _custom_ops.step5_dsa_fp8_prefill_paged_op()
+        if paged_op is not None:
+            return paged_op(
+                query,
+                cache,
+                pages,
+                regions.unsqueeze(1),
+                positions,
+                8,
+                kv_len,
+                scale,
+                1.0,
+                k_scale,
+                v_scale,
+                out,
+            )
 
     from .fp8_prefill_inputs import prepare_fp8_prefill_inputs
 
@@ -882,35 +1083,56 @@ def fp8_prefill_request(query, cache, regions, pages, positions, kv_len, scale, 
         kv_len,
         scale,
         1.0,
-        1.0,
-        1.0,
+        k_scale,
+        v_scale,
         out,
     )
 
 
 class NativeFP8Prefill(NativePrefill):
-    """Opt-in native FP8 consumer for BF16 D192 input and paged KV."""
+    """Opt-in native FP8 consumer for BF16 D192 input and BF16/FP8 paged KV."""
 
     dispatches_fp8 = True
 
     def bind(self, query, cache, table, starts, output, k_scale, v_scale):
         if not output.is_contiguous():
             return "fp8_prefill_output"
+        fp8_cache = getattr(cache, "dtype", None) in _fp8_cache_dtypes()
+        if fp8_cache:
+            k_val = _resolve_fp8_kv_scale(k_scale)
+            v_val = _resolve_fp8_kv_scale(v_scale)
+            if (
+                k_val is None
+                or v_val is None
+                or not valid_scale(self.scale * k_val * 1.4426950408889634)
+            ):
+                return "fp8_kv_scale"
+        else:
+            k_val, v_val = 1.0, 1.0
         reason = super().bind(query, cache, table, starts, output, k_scale, v_scale)
         if reason is None:
             self._request_starts = tuple(starts)
+            self._k_scale = k_val
+            self._v_scale = v_val
         return reason
 
     def _submit_batched(
         self, op, query, cache, regions, table, owners, tiles, out, logical
     ):
         starts = self._request_starts
+        k_scale = getattr(self, "_k_scale", 1.0)
+        v_scale = getattr(self, "_v_scale", 1.0)
         for request, (start, end) in enumerate(
             zip(starts[:-1], starts[1:], strict=True)
         ):
             if start == end:
                 continue
             kv_len = max(self.host_positions[start:end]) + 1
+            scale_kw = (
+                {"k_scale": k_scale, "v_scale": v_scale}
+                if (k_scale != 1.0 or v_scale != 1.0)
+                else {}
+            )
             fp8_prefill_request(
                 query[start:end],
                 cache,
@@ -920,6 +1142,7 @@ class NativeFP8Prefill(NativePrefill):
                 kv_len,
                 self.scale,
                 out[start:end],
+                **scale_kw,
             )
 
 
@@ -946,6 +1169,8 @@ def wrap_decode(original, backend, platform):
         gate=None,
     ):
         if backend() == "native":
+            fp8_cache = getattr(cache, "dtype", None) in _fp8_cache_dtypes()
+            scale_kw = {"k_scale": k_scale, "v_scale": v_scale} if fp8_cache else {}
             reason = (
                 decode_reason(
                     query,
@@ -958,6 +1183,7 @@ def wrap_decode(original, backend, platform):
                     scale,
                     query_len,
                     gate,
+                    **scale_kw,
                 )
                 if platform.is_ppu()
                 else "non_ppu"
@@ -967,11 +1193,21 @@ def wrap_decode(original, backend, platform):
             if reason is None and op is None:
                 reason = "missing_op"
             if reason is None:
+                from vllm_sail import envs
+
                 record_route(
                     "decode",
                     "native_sm80" if kind == "decode_sm80" else "native_20261110",
                     None,
                     "dispatch",
+                )
+                submit_kw = (
+                    {
+                        **scale_kw,
+                        "fp8_mma": envs.VLLM_SAIL_STEP5_FP8_KV_ATTN_DECODE_USE_FP8_MMA,
+                    }
+                    if fp8_cache
+                    else scale_kw
                 )
                 _submit_attention(
                     op,
@@ -987,6 +1223,7 @@ def wrap_decode(original, backend, platform):
                     query_len,
                     clear_inactive,
                     gate,
+                    **submit_kw,
                 )
                 record_submission("decode")
                 return None
