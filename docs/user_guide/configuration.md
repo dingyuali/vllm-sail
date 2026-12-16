@@ -341,6 +341,12 @@ output on the native M890 H4 prefill path with `VLLM_SAIL_STEP5_DSA_SCORES=v2`
 and DeepSelect. The option defaults to `0`. Unsupported batches use the
 existing scoring path. DeepSelect uses its existing rectangular input API.
 
+`VLLM_SAIL_STEP5_FP8_KV_ATTN_DECODE_USE_FP8_MMA` defaults to `1` (alias `VLLM_PPU_STEP5_FP8_KV_ATTN_DECODE_USE_FP8_MMA`)
+and enables native FP8xFP8 TC02 MMA (`m16n16k32` with per-head dynamic Q
+quantization) in both Step-5 SWA and DSA FP8 KV decode kernels on Zhenwu M890.
+Set it to `0` to fall back to the higher-precision FP16 MMA path with in-loop
+K/V dequantization.
+
 `v3` replaces the former `v2 + SCORE_MAX_BYTES=0 + SCORE_GROUPED=1`
 combination. Ordinary H4 prefill chunks reuse the grouped scorer with up to
 16 queries per group. H8, paired H4 and H16 retain their existing chunk

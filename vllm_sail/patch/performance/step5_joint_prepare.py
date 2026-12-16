@@ -116,6 +116,127 @@ def maybe_prepare_prefill(
     return (q, k, v), (index_q, index_k, weights, index_z.view(-1, 1, 256), gate, False)
 
 
+def maybe_prepare_swa_fp8_prefill(
+    owner,
+    positions,
+    qkv,
+    slots,
+    key_cache,
+    value_cache,
+    attn_metadata=None,
+):
+    """Fuse FP8 Q quantization into _sliding_paired for SWA prefill on SM89."""
+    if (
+        owner.sparse_attn is not None
+        or not owner.fuse_swa_gate
+        or not envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV
+        or not current_platform.has_device_capability(89)
+        or qkv.shape[0] < 512
+        or (attn_metadata is not None and getattr(attn_metadata, "max_query_len", 5) <= 4)
+        or not owner.use_rope
+        or owner.rotary_dim != 192
+        or owner.head_dim != 192
+        or (owner.num_heads, owner.num_kv_heads) not in ((16, 1), (8, 2))
+        or owner.attn.kv_cache_dtype not in ("fp8", "fp8_e4m3")
+        or key_cache.dtype not in (torch.uint8, torch.float8_e4m3fn)
+        or getattr(owner.attn, "query_quant", None) is None
+        or not getattr(owner.attn.impl, "supports_quant_query_input", False)
+    ):
+        return None
+    q_scale = getattr(owner.attn, "_q_scale", None)
+    k_scale = getattr(owner.attn, "_k_scale", None)
+    v_scale = getattr(owner.attn, "_v_scale", None)
+    if not all(
+        isinstance(s, torch.Tensor)
+        and s.is_cuda
+        and s.device == qkv.device
+        and s.dtype == torch.float32
+        and s.numel() == 1
+        for s in (q_scale, k_scale, v_scale)
+    ):
+        return None
+
+    from vllm_sail.models.step5.ops.sliding_qknorm_rope_cache import sliding_paired
+    from vllm_sail.patch.performance.step5_qknorm_rope_cache import _supported
+
+    if not _supported(
+        qkv,
+        owner.q_norm.weight,
+        owner.k_norm.weight,
+        owner.rotary_emb.cos_sin_cache,
+        positions,
+        slots,
+        key_cache,
+        value_cache,
+        owner.num_heads,
+        owner.num_kv_heads,
+        owner.head_dim,
+        owner.rotary_dim,
+        owner.attn.kv_cache_dtype,
+        allow_fp8_cache=True,
+    ):
+        return None
+    def _safe_version(t):
+        try:
+            return t._version
+        except (AttributeError, RuntimeError):
+            return None
+
+    qv, kv, vv = _safe_version(q_scale), _safe_version(k_scale), _safe_version(v_scale)
+    if qv is not None and kv is not None and vv is not None:
+        inv_key = (id(q_scale), id(k_scale), id(v_scale), qv, kv, vv)
+        inv_cache = getattr(owner.attn, "_sail_inv_scales", None)
+        if (
+            inv_cache is None
+            or inv_cache[0] != inv_key
+            or inv_cache[1] is not q_scale
+            or inv_cache[2] is not k_scale
+            or inv_cache[3] is not v_scale
+        ):
+            inv_q = torch.reciprocal(q_scale)
+            inv_k = torch.reciprocal(k_scale)
+            inv_v = torch.reciprocal(v_scale)
+            owner.attn._sail_inv_scales = (
+                inv_key,
+                q_scale,
+                k_scale,
+                v_scale,
+                inv_q,
+                inv_k,
+                inv_v,
+            )
+        else:
+            _, _, _, _, inv_q, inv_k, inv_v = inv_cache
+    else:
+        inv_q = torch.reciprocal(q_scale)
+        inv_k = torch.reciprocal(k_scale)
+        inv_v = torch.reciprocal(v_scale)
+
+    return sliding_paired(
+        qkv,
+        owner.q_norm.weight,
+        owner.k_norm.weight,
+        owner.rotary_emb.cos_sin_cache,
+        positions,
+        slots,
+        key_cache,
+        value_cache,
+        owner.num_heads,
+        owner.num_kv_heads,
+        owner.head_dim,
+        owner.rotary_dim,
+        owner.q_norm.variance_epsilon,
+        float(owner.zero_centered),
+        tile=4,
+        k_scale=inv_k,
+        v_scale=inv_v,
+        q_scale=inv_q,
+        fp8_q=True,
+        num_warps=2,
+        scale_is_inv=True,
+    )
+
+
 _upstream_forward = _model.Step5Attention.forward
 _forward = bind_body(_bodies.Step5Attention.forward, _model)
 
@@ -129,6 +250,12 @@ _forward = bind_body(_bodies.Step5Attention.forward, _model)
 )
 @functools.wraps(_upstream_forward)
 def forward(self, positions, hidden_states):
-    if current_platform.is_ppu() and self.sparse_attn is not None:
+    if current_platform.is_ppu() and (
+        self.sparse_attn is not None
+        or (
+            self.fuse_swa_gate
+            and self.attn.kv_cache_dtype in ("fp8", "fp8_e4m3")
+        )
+    ):
         return _forward(self, positions, hidden_states)
     return _upstream_forward(self, positions, hidden_states)

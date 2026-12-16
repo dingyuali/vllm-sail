@@ -366,6 +366,13 @@ def step5_dsa_fp8_prefill_op():
     return None
 
 
+def step5_dsa_fp8_prefill_paged_op():
+    """Return the optional compiled paged FP8 prefill op."""
+    if _ext_loaded("_C"):
+        return getattr(torch.ops._ppu_C, "step5_dsa_fp8_prefill_paged", None)
+    return None
+
+
 def step5_dsa_selector_v2(
     scores,
     positions,

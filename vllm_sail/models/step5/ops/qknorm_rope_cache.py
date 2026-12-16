@@ -185,6 +185,44 @@ def _gemma_norm_partial_rope(
     return y
 
 
+def _tensor_version(tensor: torch.Tensor) -> int | None:
+    try:
+        return tensor._version
+    except (AttributeError, RuntimeError):
+        return None
+
+
+def cached_inv_scale(
+    scale: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, bool]:
+    """Return ``(inv_scale, True)`` using a version-keyed cache when safe.
+
+    Contract: intended for static per-layer FP8 KV scales (e.g. vLLM
+    ``_k_scale`` / ``_v_scale``) that remain fixed for the lifetime of a
+    captured CUDA graph. If a scale tensor is mutated in place after capture,
+    callers must recapture any graph that consumed the cached reciprocal
+    tensor (Python-side ``_version`` checks only run on eager/recapture calls).
+    Avoids allocating or mutating tensors during CUDA graph capture on a cache
+    miss, and bypasses caching on inference-mode tensors without ``_version``.
+    """
+    if scale is None:
+        return None, False
+    version = _tensor_version(scale)
+    if version is None:
+        return scale, False
+    cached = getattr(scale, "_sail_inv_scale_cache", None)
+    if cached is not None and cached[0] == version and cached[1].device == scale.device:
+        return cached[1], True
+    if scale.is_cuda and torch.cuda.is_current_stream_capturing():
+        return scale, False
+    inv = torch.reciprocal(scale)
+    try:
+        scale._sail_inv_scale_cache = (version, inv)
+    except Exception:
+        return scale, False
+    return inv, True
+
+
 @triton.jit
 def _scatter_kv_head(
     value,
@@ -199,6 +237,9 @@ def _scatter_kv_head(
     token_stride,
     num_slot_rows,
     BLOCK_SIZE: tl.constexpr,
+    scale_ptr=None,
+    FP8_KV: tl.constexpr = False,
+    SCALE_IS_INV: tl.constexpr = False,
 ):
     """Scatter one head, skipping negative slots and padded rows."""
     page = tl.load(
@@ -212,7 +253,14 @@ def _scatter_kv_head(
         + head_offset
         + d[None, :]
     )
-    tl.store(ptr, value.to(cache_ptr.dtype.element_ty), mask=valid)
+    if FP8_KV:
+        inv_s = tl.load(scale_ptr) if SCALE_IS_INV else 1.0 / tl.load(scale_ptr)
+        val = tl.minimum(tl.maximum(value.to(tl.float32) * inv_s, -448.0), 448.0).to(
+            tl.float8e4nv
+        )
+    else:
+        val = value.to(cache_ptr.dtype.element_ty)
+    tl.store(ptr, val, mask=valid)
 
 
 @triton.jit
@@ -254,6 +302,10 @@ def _qknorm_rope_cache_kernel(
     slot=None,
     pid_t=None,
     EXPLICIT_FMA: tl.constexpr = False,
+    k_scale_ptr=None,
+    v_scale_ptr=None,
+    FP8_KV: tl.constexpr = False,
+    SCALE_IS_INV: tl.constexpr = False,
 ):
     """Assign each program one Q, K or V head and a tile of tokens."""
     if slot is None:
@@ -354,6 +406,9 @@ def _qknorm_rope_cache_kernel(
                 kc_token_stride,
                 num_slot_rows,
                 BLOCK_SIZE,
+                k_scale_ptr,
+                FP8_KV,
+                SCALE_IS_INV,
             )
     else:
         head_col = (slot - NQ - NK) * HEAD_DIM
@@ -377,6 +432,9 @@ def _qknorm_rope_cache_kernel(
                 vc_token_stride,
                 num_slot_rows,
                 BLOCK_SIZE,
+                v_scale_ptr,
+                FP8_KV,
+                SCALE_IS_INV,
             )
 
 
@@ -394,9 +452,19 @@ def _fused_prepare(
     rotary_dim: int,
     eps: float,
     norm_weight_bias: float,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Prepare Q and K and scatter K/V into the caller-owned cache."""
     rows = qkv.shape[0]
+    fp8_kv = key_cache.dtype != torch.bfloat16
+    scale_is_inv = False
+    ks_arg, vs_arg = k_scale, v_scale
+    if fp8_kv:
+        inv_k, ok_k = cached_inv_scale(k_scale)
+        inv_v, ok_v = cached_inv_scale(v_scale)
+        if ok_k and ok_v:
+            ks_arg, vs_arg, scale_is_inv = inv_k, inv_v, True
     # Full RoPE pairs two 96-wide halves. The specialized load is faster
     # for the measured large sliding shapes with one token per program.
     if (
@@ -426,11 +494,16 @@ def _fused_prepare(
             eps,
             norm_weight_bias,
             tile=1,
+            k_scale=ks_arg,
+            v_scale=vs_arg,
+            scale_is_inv=scale_is_inv,
         )
         return q, k
     q_size, kv_size = num_q_heads * 192, num_kv_heads * 192
     q = qkv.new_empty((rows, q_size))
     k = qkv.new_empty((rows, kv_size))
+    kc_in = key_cache.view(torch.float8_e4m3fn) if fp8_kv else key_cache
+    vc_in = value_cache.view(torch.float8_e4m3fn) if fp8_kv else value_cache
     _qknorm_rope_cache_kernel[(num_q_heads + 2 * num_kv_heads, rows)](
         qkv,
         positions,
@@ -439,17 +512,17 @@ def _fused_prepare(
         cos_sin_cache,
         q,
         k,
-        key_cache,
-        value_cache,
+        kc_in,
+        vc_in,
         slot_mapping,
         qkv.stride(0),
         cos_sin_cache.stride(0),
-        key_cache.stride(0),
-        key_cache.stride(1),
-        key_cache.stride(2),
-        value_cache.stride(0),
-        value_cache.stride(1),
-        value_cache.stride(2),
+        kc_in.stride(0),
+        kc_in.stride(1),
+        kc_in.stride(2),
+        vc_in.stride(0),
+        vc_in.stride(1),
+        vc_in.stride(2),
         rows,
         slot_mapping.numel(),
         Q_SIZE=q_size,
@@ -466,6 +539,10 @@ def _fused_prepare(
         BLOCK_SIZE=key_cache.shape[1],
         WRITE_CACHE=True,
         BLOCK_T=1,
+        k_scale_ptr=ks_arg,
+        v_scale_ptr=vs_arg,
+        FP8_KV=fp8_kv,
+        SCALE_IS_INV=scale_is_inv,
         num_warps=1,
     )
     return q, k
@@ -493,6 +570,8 @@ def _fused_prepare_sm80(
     rotary_dim: int,
     eps: float,
     norm_weight_bias: float,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Use independent token tiles on 810E, outside the M890 paired launcher."""
     rows = qkv.shape[0]
@@ -556,6 +635,8 @@ def _fused_prepare_fake(
     rotary_dim: int,
     eps: float,
     norm_weight_bias: float,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return (
         qkv.new_empty((qkv.shape[0], num_q_heads * 192)),

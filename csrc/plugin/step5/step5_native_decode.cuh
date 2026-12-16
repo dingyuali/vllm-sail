@@ -9,6 +9,7 @@
 #include <cmath>
 #include <optional>
 #include "step5_native_device.cuh"
+#include "step5_fp8_mma.cuh"
 #include "step5_runtime.h"
 namespace step5_native_decode {
 using namespace step5_dsa_native;
@@ -35,6 +36,7 @@ struct Decode {
     return __floats2bfloat162_rn(a, b);
   }
   float scale;
+  const float *k_scale_ptr, *v_scale_ptr;
 };
 #include "step5_native_decode_pairs.cuh"
 #include "step5_native_decode_prepared.cuh"
@@ -329,6 +331,7 @@ template <int Threads> __global__ void merge_single_row(Decode p) {
     out[0] = p.output_pair(sum.x, sum.y, sigmoid); out[1] = p.output_pair(sum.z, sum.w, sigmoid);
   }
 }
+#include "step5_native_decode_fp8.cuh"
 void launch_single_row(Decode p, hggcStream_t stream) {
   const dim3 blocks(p.splits, p.heads / 8);
   packed_attention<8, kSingleRowTile, 1, false, true><<<blocks, 32, 0, stream>>>(p);
@@ -348,9 +351,13 @@ template <int Warps, bool Direct = false> void launch(Decode p, hggcStream_t str
 void run(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions, const at::Tensor& table,
     const at::Tensor& positions, const at::Tensor& active, const at::Tensor& out,
     const std::optional<at::Tensor>& gate, int64_t query_len, bool clear_inactive, double scale,
-    bool allow_paired, bool preprepared = false) {
+    bool allow_paired, bool preprepared = false,
+    const std::optional<at::Tensor>& k_scale = std::nullopt,
+    const std::optional<at::Tensor>& v_scale = std::nullopt,
+    bool fp8_mma = true) {
   const int rows = q.size(0), heads = q.size(1);
   if (!rows) return;
+  const bool fp8_kv = cache.scalar_type() != at::kBFloat16;
   const c10::cuda::CUDAGuard guard(q.device());
   int desired = rows >= kDirectRows ? 1 : rows <= 4 ? kMaxSplits : rows <= 32 ? 16 : rows <= 160 ? 12 : rows <= 320 ? 8 : 4;
   const int slots = regions.size(1), partitions = rows <= kSingleWarpRows ? slots : (slots + 1) / 2;
@@ -366,7 +373,33 @@ void run(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions
   p.rows = rows; p.heads = heads; p.slots = slots; p.splits = splits; p.groups = cache.size(1); p.rows_per_request = p.groups * query_len;
   p.qs = q.stride(0); p.qh = q.stride(1); p.os = out.stride(0); p.oh = out.stride(1); p.rs = regions.stride(0);
   p.gs = gate ? gate->stride(0) : 0; p.gh = gate ? gate->stride(1) : 0; p.clear_inactive = clear_inactive || gate.has_value(); p.scale = scale;
+  p.k_scale_ptr = (fp8_kv && k_scale) ? k_scale->data_ptr<float>() : nullptr;
+  p.v_scale_ptr = (fp8_kv && v_scale) ? v_scale->data_ptr<float>() : nullptr;
   const auto stream = get_current_cuda_stream(q.get_device());
+  if (fp8_kv) {
+    if (allow_paired && can_prepare(p, query_len)) {
+      launch_stream_fp8<RegionLayout::Prepared>(p, options, stream, preprepared, fp8_mma);
+      step5_runtime::check(hggcGetLastError());
+      return;
+    }
+    if (allow_paired && rows == 64 && heads == 16 && slots == 513 && p.groups == 1 &&
+        p.kv.token_stride == 2 * kHeadDim) {
+      if (can_stream_compact(p)) launch_stream_fp8<RegionLayout::Compact>(p, options, stream, false, fp8_mma);
+      else launch_stream_fp8<RegionLayout::Paged>(p, options, stream, false, fp8_mma);
+      step5_runtime::check(hggcGetLastError());
+      return;
+    }
+    auto partial = at::empty({partial_rows, kHeadDim}, options);
+    auto partial_lse = at::empty({(single ? 2 : 1) * partial_rows}, options);
+    p.partial = partial.data_ptr<float>();
+    p.partial_lse = partial_lse.data_ptr<float>();
+    if (single) launch_single_row_fp8(p, stream, fp8_mma);
+    else if (rows >= kDirectRows) launch_fp8<2, true>(p, stream, fp8_mma);
+    else if (rows <= kSingleWarpRows) launch_fp8<1>(p, stream, fp8_mma);
+    else launch_fp8<2>(p, stream, fp8_mma);
+    step5_runtime::check(hggcGetLastError());
+    return;
+  }
   if (allow_paired && can_prepare(p, query_len)) {
     launch_stream<RegionLayout::Prepared>(p, options, stream, preprepared);
     step5_runtime::check(hggcGetLastError());

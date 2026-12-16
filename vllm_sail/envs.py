@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV: bool = True
     VLLM_SAIL_STEP5_FUSED_ROUTER: bool = True
     VLLM_SAIL_STEP5_FUSED_SWA_DECODE: bool = True
+    VLLM_SAIL_STEP5_FP8_KV_ATTN_DECODE_USE_FP8_MMA: bool = True
     VLLM_SAIL_STEP5_INDEXER_PER_TOKEN: bool = True
     VLLM_SAIL_STEP5_FUSE_DP_COORDINATION: bool = False
     VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS: int = 0
@@ -114,6 +115,7 @@ if TYPE_CHECKING:
     VLLM_PPU_STEP5_QKNORM_ROPE_CACHEKV: bool = True
     VLLM_PPU_STEP5_FUSED_ROUTER: bool = True
     VLLM_PPU_STEP5_FUSED_SWA_DECODE: bool = True
+    VLLM_PPU_STEP5_FP8_KV_ATTN_DECODE_USE_FP8_MMA: bool = True
     VLLM_PPU_STEP5_TP_DENSE_FFN: bool = False
     VLLM_PPU_STEP5_INDEXER_PER_TOKEN: bool = True
     VLLM_PPU_STEP5_FUSE_DP_COORDINATION: bool = False
@@ -324,6 +326,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # -- Step5 DSA ----------------------------------------------------------
     "VLLM_SAIL_STEP5_FUSED_ROUTER": _bool("VLLM_SAIL_STEP5_FUSED_ROUTER", True),
     "VLLM_SAIL_STEP5_FUSED_SWA_DECODE": _bool("VLLM_SAIL_STEP5_FUSED_SWA_DECODE", True),
+    # Use native FP8xFP8 TC02 MMA (m16n16k32, with per-head dynamic Q quant) in
+    # both Step-5 SWA and DSA FP8 KV decode kernels. Set to 0 to fall back to
+    # FP16 MMA with in-loop K/V dequantization when higher numeric precision is
+    # required.
+    "VLLM_SAIL_STEP5_FP8_KV_ATTN_DECODE_USE_FP8_MMA": _bool(
+        "VLLM_SAIL_STEP5_FP8_KV_ATTN_DECODE_USE_FP8_MMA", True
+    ),
     "VLLM_SAIL_STEP5_INDEXER_PER_TOKEN": _bool(
         "VLLM_SAIL_STEP5_INDEXER_PER_TOKEN", True
     ),
