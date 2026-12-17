@@ -29,7 +29,7 @@ inline void no_alias(const at::Tensor& out, std::initializer_list<at::Tensor> in
 }
 inline void common(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions,
     const at::Tensor& table, const at::Tensor& pos, const at::Tensor& out, double scale,
-    bool allow_fp8_cache = false) {
+    bool allow_fp8_cache = false, bool wide_decode = false) {
   tensor(q, q, at::kBFloat16, 3); tensor(out, q, at::kBFloat16, 3);
   const auto cache_dtype = cache.scalar_type();
   if (allow_fp8_cache && (cache_dtype == at::kByte || cache_dtype == at::kFloat8_e4m3fn)) {
@@ -42,8 +42,11 @@ inline void common(const at::Tensor& q, const at::Tensor& cache, const at::Tenso
   const auto* prop = at::cuda::getDeviceProperties(q.get_device());
   TORCH_CHECK(prop->major == 8 && prop->minor == 9, "native DSA: only PPU 1.5 (sm89) is supported");
   TORCH_CHECK(q.size(2) == 192 && (q.size(1) == 8 || q.size(1) == 16) && out.sizes() == q.sizes(), "native DSA: unsupported head/output geometry");
+  const int64_t block = cache.size(2);
+  const bool supported_block = block == 16 || block == 32 || block == 64 ||
+    block == 128 || (wide_decode && block >= 64 && block % 64 == 0);
   TORCH_CHECK(cache.size(0) > 0 && cache.size(1) > 0 && cache.size(3) == 384 &&
-    (cache.size(2) == 16 || cache.size(2) == 32 || cache.size(2) == 64 || cache.size(2) == 128), "native DSA: unsupported cache geometry");
+    supported_block, "native DSA: unsupported cache geometry");
   TORCH_CHECK(regions.size(0) == q.size(0) && regions.size(1) > 0 && regions.size(1) <= 513 &&
     regions.stride(1) == 1 && pos.numel() == q.size(0) && pos.is_contiguous(), "native DSA: unsupported selection/position");
   TORCH_CHECK(table.stride(1) == 1 && table.size(0) > 0 && table.size(1) > 0 &&
@@ -83,7 +86,7 @@ inline void decode(const at::Tensor& q, const at::Tensor& cache, const at::Tenso
     const std::optional<at::Tensor>& gate, int64_t query_len, double scale,
     const std::optional<at::Tensor>& k_scale = std::nullopt,
     const std::optional<at::Tensor>& v_scale = std::nullopt) {
-  common(q, cache, regions, table, pos, out, scale, /*allow_fp8_cache=*/true);
+  common(q, cache, regions, table, pos, out, scale, /*allow_fp8_cache=*/true, /*wide_decode=*/true);
   tensor(active, q, at::kBool, 1);
   if (cache.scalar_type() != at::kBFloat16) {
     TORCH_CHECK(k_scale.has_value() && v_scale.has_value() &&

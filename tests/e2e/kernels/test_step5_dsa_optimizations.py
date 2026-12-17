@@ -651,6 +651,59 @@ def test_native_paired_decode(gate_enabled, rows):
     assert torch.all(actual[~active] == (0 if gate_enabled else 2))
 
 
+@pytest.mark.parametrize("block_size", [192, 256, 384, 512, 1024])
+@pytest.mark.parametrize("rows", [64, 128])
+def test_native_decode_wide_pages_match_64(block_size, rows):
+    import torch
+
+    from vllm_sail import _custom_ops
+    from vllm_sail.models.step5.ops.dsa_native import compiled_op
+
+    if compiled_op("decode_wide") is None:
+        pytest.skip("wide Step5 native decode attention is not compiled")
+    torch.manual_seed(421)
+    device, dtype = "cuda", torch.bfloat16
+    kv_len = 12288
+    q = torch.randn(rows, 16, 192, device=device, dtype=dtype)
+    kv = torch.randn(kv_len, 384, device=device, dtype=dtype).mul_(0.25)
+    positions = torch.arange(rows, device=device) % 4 + kv_len - 4
+    active = torch.ones(rows, device=device, dtype=torch.bool)
+    active[2::8] = False
+    regions = torch.stack(
+        [torch.randperm(kv_len // 8 - 1, device=device)[:512] for _ in range(rows)]
+    )
+    regions = torch.cat((regions, positions[:, None] // 8), dim=1)
+    regions[1, :4] = -1
+    regions[3, :4] = torch.iinfo(torch.int64).max
+    gate = torch.randn(rows, 16, device=device, dtype=dtype)
+
+    def run(block):
+        pages = kv_len // block
+        storage = torch.zeros(pages, 1, 2 * block, 384, device=device, dtype=dtype)
+        cache = storage[:, :, :block]
+        cache.copy_(kv.view_as(cache).flip(0))
+        table = torch.arange(pages - 1, -1, -1, device=device, dtype=torch.int32)
+        out = torch.empty_like(q)
+        _custom_ops.step5_dsa_native_decode(
+            q,
+            cache,
+            regions,
+            table.repeat(rows // 4, 1),
+            positions,
+            active,
+            out,
+            192**-0.5,
+            query_len=4,
+            gate=gate,
+        )
+        return out
+
+    expected = run(64)
+    actual = run(block_size)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert torch.all(actual[~active] == 0)
+
+
 @pytest.mark.parametrize(("rows", "width"), [(3072, 4096), (4096, 8192)])
 def test_prefill_selector_preserves_cutoff_ties(monkeypatch, rows, width):
     import torch

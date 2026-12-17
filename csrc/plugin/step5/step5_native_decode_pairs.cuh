@@ -575,7 +575,7 @@ __global__ void step4_dsa_paged_decode_merge_native(Decode p, const float* split
 void launch_paired(Decode p, const at::TensorOptions& options, hggcStream_t stream) {
   constexpr int splits = 8, slots = 513;
   const int pairs = p.rows / 2;
-  const int64_t physical_regions = int64_t(p.kv.page_count) << p.kv.region_shift;
+  const int64_t physical_regions = int64_t(p.kv.page_count) * p.kv.regions_per_page;
   const auto ints = options.dtype(at::kInt);
   auto pair_metadata = at::empty({pairs, 3, 2 * slots}, ints);
   auto pair_counts = at::empty({pairs, 2}, ints);

@@ -395,16 +395,16 @@ __global__ void prepare_decode_regions(Decode p, int64_t* packed) {
 inline bool can_prepare(const Decode& p, int64_t query_len) {
   const auto& kv = p.kv;
   const int64_t last =
-      (kv.page_count - 1) * kv.block_stride + ((8 << kv.region_shift) - 1) * kv.token_stride;
+      (kv.page_count - 1) * kv.block_stride + (8 * kv.regions_per_page - 1) * kv.token_stride;
   return p.heads == 16 && p.groups == 1 && query_len % 2 == 0 && p.rows >= 32 && p.rows <= 128 &&
          p.rows % 4 == 0 && p.slots >= 128 && kv.token_stride == 2 * kHeadDim &&
-         kv.block_stride >= 2 * (8 << kv.region_shift) * kv.token_stride &&
+         kv.block_stride >= int64_t(16) * kv.regions_per_page * kv.token_stride &&
          (last >> 6) <= UINT32_MAX;
 }
 
 inline bool can_stream_compact(const Decode& p) {
   const auto& kv = p.kv;
-  const int64_t stride = (8 << kv.region_shift) * (2 * kHeadDim);
+  const int64_t stride = int64_t(8) * kv.regions_per_page * (2 * kHeadDim);
   return kv.block_stride == stride && kv.page_count * (stride / 64) <= (int64_t(1) << 32);
 }
 

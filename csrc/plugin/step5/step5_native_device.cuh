@@ -49,28 +49,40 @@ struct PagedKV {
   const __ppu_bfloat16* data;
   const int32_t* table;
   int64_t block_stride, group_stride, token_stride, table_stride;
-  int region_shift, page_count, table_width, requests;
+  int region_shift, regions_per_page, page_count, table_width, requests;
+  __device__ __forceinline__ unsigned page_index(unsigned region) const {
+    return region_shift >= 0 ? region >> region_shift : region / unsigned(regions_per_page);
+  }
+  __device__ __forceinline__ unsigned page_region(unsigned region, unsigned page) const {
+    return region_shift >= 0 ? region & (unsigned(regions_per_page) - 1) :
+      region - page * unsigned(regions_per_page);
+  }
   // Narrow only after checking the full int64 owner/region, so truncated high
   // bits can never turn into a valid page.
   __device__ __forceinline__ int physical_region(int64_t request, int64_t region) const {
     if (request < 0 || request >= requests || region < 0 || region > INT_MAX / 8) return -1;
-    const int64_t logical_page = region >> region_shift;
+    const unsigned logical_page = page_index(unsigned(region));
     if (logical_page >= table_width) return -1;
     const int page = table[request * table_stride + logical_page];
-    return unsigned(page) < unsigned(page_count)
-      ? (page << region_shift) | (int(region) & ((1 << region_shift) - 1)) : -1;
+    if (unsigned(page) >= unsigned(page_count)) return -1;
+    const unsigned in_page = page_region(unsigned(region), logical_page);
+    return region_shift >= 0 ? (page << region_shift) | in_page :
+      page * regions_per_page + in_page;
   }
   __device__ __forceinline__ int64_t offset(unsigned region) const {
-    return int64_t(region >> region_shift) * block_stride +
-      int64_t(region & ((1u << region_shift) - 1)) * kRegionTokens * token_stride;
+    const unsigned page = page_index(region);
+    return int64_t(page) * block_stride +
+      int64_t(page_region(region, page)) * kRegionTokens * token_stride;
   }
   __device__ __forceinline__ int64_t row_bytes() const { return token_stride * sizeof(__ppu_bfloat16); }
 };
 inline PagedKV paged_kv(const at::Tensor& cache, const at::Tensor& table) {
   const int block = cache.size(2);
-  const int shift = block == 16 ? 1 : block == 32 ? 2 : block == 64 ? 3 : 4;
+  const unsigned regions_per_page = static_cast<unsigned>(block) / kRegionTokens;
+  const int shift = (regions_per_page & (regions_per_page - 1)) == 0
+      ? __builtin_ctz(regions_per_page) : -1;
   return {reinterpret_cast<const __ppu_bfloat16*>(cache.data_ptr()), table.data_ptr<int32_t>(),
-    cache.stride(0), cache.stride(1), cache.stride(2), table.stride(0), shift,
+    cache.stride(0), cache.stride(1), cache.stride(2), table.stride(0), shift, int(regions_per_page),
     int(cache.size(0)), int(table.size(1)), int(table.size(0))};
 }
 __device__ __forceinline__ int checked_position(int64_t pos) {

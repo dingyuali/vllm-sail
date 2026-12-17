@@ -168,7 +168,7 @@ def _can_fused_select_and_prepare(
     ):
         return False
     block_size = kv_cache.shape[2]
-    if block_size not in (16, 32, 64, 128):
+    if block_size not in (16, 32) and (block_size < 64 or block_size % 64):
         return False
     last = (kv_cache.shape[0] - 1) * kv_cache.stride(0) + (block_size - 1) * 384
     return (last >> 6) <= 0xFFFFFFFF
@@ -241,8 +241,11 @@ def _install_native_decode(adapter_module):
 
                 from vllm_sail import _custom_ops
 
-                op = modern.compiled_op("decode")
+                kind = modern.decode_op_kind(query.device, kv_cache.shape[2])
+                op = modern.compiled_op(kind)
                 select_prep = _custom_ops.step5_dsa_decode_select_and_prepare_op()
+                if kind == "decode_wide":
+                    select_prep = getattr(select_prep, "wide", None)
                 if op is not None and select_prep is not None:
                     packed = torch.empty(
                         (query.shape[0], topk + 1),
@@ -268,9 +271,7 @@ def _install_native_decode(adapter_module):
                         **scale_kw,
                     )
                     if reason is None:
-                        from vllm_sail import envs
-
-                        _custom_ops.step5_dsa_decode_select_and_prepare(
+                        select_prep(
                             scores,
                             current,
                             kv_cache,
@@ -480,12 +481,16 @@ def install():
         use_native = plan_reject is None
         if plan_reject is not None:
             modern.reject(plan_reject)
+        # Wide native FP8 prefill can use the host upper bound for allocation
+        # and the exact device positions for masking. The reference cannot
+        # plan this geometry from upper bounds, so defer its sync to rejection.
+        wide_upper_bound = use_native and positions is not None and layout.block_size > 128
         # If an inexact MRv2 upper bound exceeds the staging budget, the original
         # planner has no sync-free fallback plan. Keep the original behavior then
         # and do not build a native runtime that may not fall back before launch.
         staging_bytes = int(((lengths + layout.block_size - 1)
                              // layout.block_size).sum()) * layout.block_size * layout.head_size * 4
-        if (positions is not None and (
+        if (positions is not None and not wide_upper_bound and (
                 layout.block_size not in (16, 32, 64, 128)
                 or ((layout.quantized or layout.groups > 1)
                     and staging_bytes > attention_module._PREFILL_STAGING_BYTES))):
@@ -510,10 +515,16 @@ def install():
             # Do not capture metadata, avoiding a reference cycle between the runtime
             # and the scheduler metadata.
             saved_lengths = lengths.copy()
+            exact_lengths = None
 
             def reference(impl, metadata):
+                nonlocal exact_lengths
                 token = _REFERENCE.set(True)
                 try:
+                    if wide_upper_bound:
+                        if exact_lengths is None:
+                            exact_lengths = metadata.seq_lens[:metadata.num_actual_reqs].cpu().numpy()
+                        return original_plan(impl, metadata, n, exact_lengths, layout)
                     return original_plan(impl, metadata, n, saved_lengths, layout, positions)
                 finally:
                     _REFERENCE.reset(token)

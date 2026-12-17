@@ -53,7 +53,6 @@ def _encode_reference_regions(
     query_len: int,
 ):
     """CPU reference matching step5_dsa_decode_fused::PrepareParams::encode."""
-    import torch
 
     sel = selected.cpu().tolist()
     tbl = block_table.cpu().tolist()
@@ -62,7 +61,7 @@ def _encode_reference_regions(
 
     page_count = kv_cache.shape[0]
     page_size = kv_cache.shape[2]
-    region_shift = (page_size // _REGION_TOKENS).bit_length() - 1
+    regions_per_page = page_size // _REGION_TOKENS
     block_stride = kv_cache.stride(0)
     token_stride = kv_cache.stride(2)
     table_width = block_table.shape[1]
@@ -81,17 +80,13 @@ def _encode_reference_regions(
                 continue
             if req < 0 or req >= requests:
                 continue
-            logical_page = region_id >> region_shift
+            logical_page, in_page = divmod(region_id, regions_per_page)
             if logical_page >= table_width:
                 continue
             page = tbl[req][logical_page]
             if page < 0 or page >= page_count:
                 continue
-            physical = (page << region_shift) | (region_id & ((1 << region_shift) - 1))
-            kv_off = (
-                (physical >> region_shift) * block_stride
-                + (physical & ((1 << region_shift) - 1)) * _REGION_TOKENS * token_stride
-            )
+            kv_off = page * block_stride + in_page * _REGION_TOKENS * token_stride
             visible = min(_REGION_TOKENS, p - region_id * _REGION_TOKENS + 1)
             encoded.append(((kv_off >> 6) << 4) | visible)
         encoded.sort()
@@ -219,7 +214,10 @@ def test_decode_select_and_prepare_matches_reference_across_tiers(rows):
 
 @pytest.mark.parametrize("rows", [32, 48])
 @pytest.mark.parametrize("use_gate", [False, True])
-def test_decode_select_and_prepare_end_to_end_matches_unfused_decode(rows, use_gate):
+@pytest.mark.parametrize("page_size", [64, 256, 384, 1024])
+def test_decode_select_and_prepare_end_to_end_matches_unfused_decode(
+    rows, use_gate, page_size
+):
     """Verify 4-in-1 + preprepared=True native decode matches unfused select + decode."""
     import torch
 
@@ -227,25 +225,27 @@ def test_decode_select_and_prepare_end_to_end_matches_unfused_decode(rows, use_g
     from vllm_sail.models.step5.ops import dsa_native as modern
     from vllm_sail.models.step5.ops.selector_v2 import select_regions
 
-    decode_op = modern.compiled_op("decode")
-    if decode_op is None or (
-        getattr(torch.ops._ppu_C, "step5_dsa_decode_select_and_prepare", None) is None
-    ):
+    decode_op = modern.compiled_op("decode_wide" if page_size > 128 else "decode")
+    select_prep = _custom_ops.step5_dsa_decode_select_and_prepare_op()
+    if page_size > 128:
+        select_prep = getattr(select_prep, "wide", None)
+    if decode_op is None or select_prep is None:
         pytest.skip("Step-5 native decode or select_and_prepare op is not compiled")
 
     width = 24576
     query_len = 4
     requests = rows // query_len
-    page_size = 64
     regions_per_page = page_size // _REGION_TOKENS
-    table_width = width // regions_per_page
+    table_width = (width + regions_per_page - 1) // regions_per_page
     page_count = table_width + 4
 
     torch.manual_seed(77 + rows + int(use_gate))
     query = torch.randn((rows, 16, 192), dtype=torch.bfloat16, device="cuda") * 0.25
     # Production strided KV cache view: block_stride >= 2 * page_size * 384 (required by can_prepare).
     kv_cache_full = (
-        torch.randn((page_count, 2, page_size, 384), dtype=torch.bfloat16, device="cuda")
+        torch.randn(
+            (page_count, 2, page_size, 384), dtype=torch.bfloat16, device="cuda"
+        )
         * 0.25
     )
     kv_cache = kv_cache_full[:, :1, :, :]
@@ -275,7 +275,18 @@ def test_decode_select_and_prepare_end_to_end_matches_unfused_decode(rows, use_g
     )
     scale = 192**-0.5
 
-    ref_regions = select_regions(scores, current, _TOPK, sort=True)
+    # Check both selector variants against an independent stable CPU rank.
+    ref_regions = torch.full((rows, _TOPK + 1), -1, dtype=torch.int64)
+    for row, (row_scores, end) in enumerate(
+        zip(scores.cpu(), current.cpu().tolist(), strict=True)
+    ):
+        count = min(_TOPK, end)
+        chosen = torch.argsort(row_scores[:end], descending=True, stable=True)[:count]
+        ref_regions[row, _TOPK - count : _TOPK] = chosen.sort().values
+        ref_regions[row, _TOPK] = end
+    ref_regions = ref_regions.to(query.device)
+    selected = select_regions(scores, current, _TOPK, sort=True)
+    torch.testing.assert_close(selected, ref_regions, atol=0, rtol=0)
     ref_out = torch.empty_like(query)
     decode_op(
         query,
@@ -294,9 +305,14 @@ def test_decode_select_and_prepare_end_to_end_matches_unfused_decode(rows, use_g
     )
 
     packed = torch.empty((rows, _TOPK + 1), dtype=torch.int64, device="cuda")
-    _custom_ops.step5_dsa_decode_select_and_prepare(
+    select_prep(
         scores, current, kv_cache, block_table, positions, active, packed, query_len
     )
+    expected = _encode_reference_regions(
+        ref_regions, kv_cache, block_table, positions, active, query_len
+    )
+    for row, codes in enumerate(packed[:-1].cpu().tolist()):
+        assert sorted(code for code in codes if code) == expected[row], row
     fused_out = torch.empty_like(query)
     decode_op(
         query,

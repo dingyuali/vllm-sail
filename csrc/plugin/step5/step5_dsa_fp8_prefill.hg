@@ -12,6 +12,7 @@
 #include <hggc_fp8.h>
 #include <hggc_runtime.h>
 #include <limits>
+#include <string>
 #include <torch/all.h>
 #include <torch/library.h>
 #include <type_traits>
@@ -254,7 +255,22 @@ struct PagedKVView {
   int page_size;
   int page_shift;
   int page_mask;
+  uint32_t page_reciprocal;
   int num_pages;
+
+  __device__ __forceinline__ int wide_page_index(uint32_t token) const {
+    // The host chooses enough reciprocal bits for exact division of tokens
+    // bounded by INT_MAX.
+    return __umulhi(token, page_reciprocal) >> page_shift;
+  }
+
+  __device__ __forceinline__ int page_index(uint32_t token) const {
+    return page_reciprocal == 0 ? token >> page_shift : wide_page_index(token);
+  }
+
+  __device__ __forceinline__ int page_offset(int token, int page) const {
+    return page_reciprocal == 0 ? token & page_mask : token - page * page_size;
+  }
 };
 }  // namespace step5_dsa_fp8::detail
 
@@ -418,7 +434,7 @@ __device__ __forceinline__ void prepare(const RegionIdx* regions,
   auto valid_region_page = [&](int region) -> bool {
     if constexpr (!Paged) return true;
     if (region < 0) return false;
-    const int64_t lp = (int64_t(region) << 3) >> paged.page_shift;
+    const int64_t lp = paged.page_index(uint32_t(region) * 8);
     const int pp = paged.pages[lp * paged.pt_stride];
     return pp >= 0 && pp < paged.num_pages;
   };
@@ -804,8 +820,8 @@ __device__ __forceinline__ void prefill(
     if constexpr (Dense) {
       if constexpr (Paged) {
         const int t0 = DSA_FP8_UNIF(tile * K);
-        const int lp = DSA_FP8_UNIF(t0 >> paged.page_shift);
-        const int in_page = DSA_FP8_UNIF(t0 & paged.page_mask);
+        const int lp = DSA_FP8_UNIF(paged.page_index(t0));
+        const int in_page = DSA_FP8_UNIF(paged.page_offset(t0, lp));
         const int pp = DSA_FP8_UNIF(
             t0 < kv_len ? paged.pages[int64_t(lp) * paged.pt_stride] : -1);
         const bool ok = pp >= 0 && pp < paged.num_pages;
@@ -813,7 +829,7 @@ __device__ __forceinline__ void prefill(
             paged.cache + (ok ? int64_t(pp) : 0) * paged.page_stride +
             head * paged.head_stride;
         const int prows = DSA_FP8_UNIF(
-            ok ? min(paged.page_size, kv_len - (lp << paged.page_shift)) : 0);
+            ok ? min(paged.page_size, kv_len - (t0 - in_page)) : 0);
         const int srow = DSA_FP8_UNIF(ok ? in_page : prows);
         if (region == 0)
           aiu_region<K>(sk + stage * KStageBytes, pbase, prows, srow,
@@ -833,8 +849,8 @@ __device__ __forceinline__ void prefill(
       }
     } else {
       if constexpr (Paged) {
-        const int lp = DSA_FP8_UNIF(token >> paged.page_shift);
-        const int in_page = DSA_FP8_UNIF(token & paged.page_mask);
+        const int lp = DSA_FP8_UNIF(paged.page_index(token));
+        const int in_page = DSA_FP8_UNIF(paged.page_offset(token, lp));
         const int pp = DSA_FP8_UNIF(
             token < kv_len ? paged.pages[int64_t(lp) * paged.pt_stride] : -1);
         const bool ok = pp >= 0 && pp < paged.num_pages;
@@ -842,7 +858,7 @@ __device__ __forceinline__ void prefill(
             paged.cache + (ok ? int64_t(pp) : 0) * paged.page_stride +
             head * paged.head_stride;
         const int prows = DSA_FP8_UNIF(
-            ok ? min(paged.page_size, kv_len - (lp << paged.page_shift)) : 0);
+            ok ? min(paged.page_size, kv_len - (token - in_page)) : 0);
         const int srow = DSA_FP8_UNIF(ok ? in_page : prows);
         aiu_region(sk + stage * KStageBytes + region * (8 * D), pbase, prows,
                    srow, paged.token_stride);
@@ -1276,12 +1292,12 @@ __device__ __forceinline__ void check_fp8_nan_paged_fragment(
   const int d = i % (Dim / 16) * 16;
   const int h = (i / (Dim / 16)) % heads;
   const int t = i / (Dim / 16) / heads;
-  const int lp = t >> paged.page_shift;
+  const int lp = paged.page_index(t);
   const int pp = paged.pages[int64_t(lp) * paged.pt_stride];
   if (pp < 0 || pp >= paged.num_pages) return;
   const E4M3* base = paged.cache + int64_t(pp) * paged.page_stride +
                      h * paged.head_stride +
-                     int64_t(t & paged.page_mask) * paged.token_stride + d;
+                     int64_t(paged.page_offset(t, lp)) * paged.token_stride + d;
   const auto a = *reinterpret_cast<const Vec16*>(base);
   const auto b = *reinterpret_cast<const Vec16*>(base + Dim);
   bool bad = false;
@@ -1326,7 +1342,7 @@ constexpr int SharedBytes =
     2 * Stages * KVBytes + PBytes + (Stages == 1 ? QBytes : 0) +
     Stages * Keys * sizeof(int) + 10 * Heads * sizeof(float);
 template <int RegionBlock, bool QueryBF16, bool Split, bool KVBF16, int Stages,
-          bool Paged = false, typename RegionIdx = int>
+          bool Paged = false, typename RegionIdx = int, bool WidePage = false>
 __global__ __launch_bounds__(Threads) void prefill(
     const void* query, const E4M3* key, const E4M3* value,
     const RegionIdx* regions, const int64_t* positions, __ppu_bfloat16* out,
@@ -1412,7 +1428,9 @@ __global__ __launch_bounds__(Threads) void prefill(
             bool ok = region >= 0 && region <= horizon / RegionBlock;
             if constexpr (Paged) {
               if (ok) {
-                const int lp = int((region * RegionBlock) >> paged.page_shift);
+                const int lp =
+                    WidePage ? paged.wide_page_index(uint32_t(region) * RegionBlock)
+                             : int((region * RegionBlock) >> paged.page_shift);
                 const int pp = paged.pages[int64_t(lp) * paged.pt_stride];
                 ok = pp >= 0 && pp < paged.num_pages;
               }
@@ -1506,14 +1524,17 @@ __global__ __launch_bounds__(Threads) void prefill(
         const E4M3* ksrc = nullptr;
         const E4M3* vsrc = nullptr;
         if constexpr (Paged) {
-          const int lp = safe >> paged.page_shift;
+          const int lp = WidePage ? paged.wide_page_index(safe)
+                                  : safe >> paged.page_shift;
+          const int offset = WidePage ? safe - lp * paged.page_size
+                                      : safe & paged.page_mask;
           const int pp =
               valid ? paged.pages[int64_t(lp) * paged.pt_stride] : -1;
           valid = valid && pp >= 0 && pp < paged.num_pages;
           const int safe_pp = valid ? pp : 0;
           ksrc = paged.cache + int64_t(safe_pp) * paged.page_stride +
                  head * paged.head_stride +
-                 int64_t(safe & paged.page_mask) * paged.token_stride + col;
+                 int64_t(offset) * paged.token_stride + col;
           vsrc = ksrc + Dim;
         } else {
           ksrc = key + int64_t(safe) * kt + head * kh + col;
@@ -2070,8 +2091,11 @@ at::Tensor forward_paged(const at::Tensor& q, const at::Tensor& kv_cache,
               "sparse GQA FP8 paged expects 4D interleaved [P, Hkv, B, 2*192] cache");
   const int64_t kv_heads = kv_cache.size(1);
   const int64_t page_size = kv_cache.size(2);
-  TORCH_CHECK(page_size >= 8 && (page_size & (page_size - 1)) == 0,
-              "sparse GQA FP8 paged: page_size must be a power of 2 >= 8");
+  const bool power_of_two = (page_size & (page_size - 1)) == 0;
+  // The paged dense kernel loads K64 tiles from a single physical page.
+  TORCH_CHECK(page_size >= 8 && (power_of_two || page_size % reuse::K == 0),
+              "sparse GQA FP8 paged: page_size must be a power of 2 >= 8 "
+              "or a multiple of 64");
   TORCH_CHECK(kv_heads > 0 &&
                   (q.size(1) == 8 * kv_heads || q.size(1) == 16 * kv_heads),
               "sparse GQA FP8 paged expects GQA8 or GQA16");
@@ -2144,8 +2168,16 @@ at::Tensor forward_paged(const at::Tensor& q, const at::Tensor& kv_cache,
   paged.token_stride = kv_cache.stride(2);
   paged.pt_stride = pages.stride(0);
   paged.page_size = int(page_size);
-  paged.page_shift = __builtin_ctz(unsigned(page_size));
-  paged.page_mask = int(page_size - 1);
+  if (power_of_two) {
+    paged.page_shift = __builtin_ctz(unsigned(page_size));
+    paged.page_mask = int(page_size - 1);
+  } else {
+    paged.page_shift = 31 - __builtin_clz(unsigned(page_size));
+    const uint64_t numerator = uint64_t(1) << (32 + paged.page_shift);
+    // Rounding up adds less than 1 / page_size of quotient error when
+    // token < 2^31 and page_size < 2^(page_shift + 1).
+    paged.page_reciprocal = uint32_t((numerator + page_size - 1) / page_size);
+  }
   paged.num_pages = int(kv_cache.size(0));
 
   const bool regions_i64 = regions.scalar_type() == at::kLong;
@@ -2256,11 +2288,11 @@ at::Tensor forward_paged(const at::Tensor& q, const at::Tensor& kv_cache,
 #define LAUNCH_PAGED_TYPED(BF, SPLIT, STAGES, RTYPE)                           \
   do {                                                                         \
     TORCH_CHECK(                                                               \
-        hggcFuncSetAttribute(prefill<8, BF, SPLIT, false, STAGES, true, RTYPE>,\
+        hggcFuncSetAttribute(prefill<8, BF, SPLIT, false, STAGES, true, RTYPE, WidePage>,\
                              hggcFuncAttributeMaxDynamicSharedMemorySize,      \
                              SharedBytes<STAGES>) == hggcSuccess,              \
         "sparse GQA FP8 paged: shared memory configuration failed");           \
-    prefill<8, BF, SPLIT, false, STAGES, true, RTYPE>                          \
+    prefill<8, BF, SPLIT, false, STAGES, true, RTYPE, WidePage>                          \
         <<<fallback_grid, Threads, SharedBytes<STAGES>, stream>>>(             \
             q.data_ptr(), nullptr, nullptr, regions.data_ptr<RTYPE>(),         \
             positions.data_ptr<int64_t>(),                                     \
@@ -2302,10 +2334,18 @@ at::Tensor forward_paged(const at::Tensor& q, const at::Tensor& kv_cache,
       SCHEDULE_PAGED(false, SPLIT);         \
     }                                       \
   } while (0)
-  if (splits > 1) {
-    QUERY_PAGED(true);
+  auto launch_fallback = [&](auto wide) {
+    constexpr bool WidePage = decltype(wide)::value;
+    if (splits > 1) {
+      QUERY_PAGED(true);
+    } else {
+      QUERY_PAGED(false);
+    }
+  };
+  if (power_of_two) {
+    launch_fallback(std::false_type{});
   } else {
-    QUERY_PAGED(false);
+    launch_fallback(std::true_type{});
   }
 #undef QUERY_PAGED
 #undef SCHEDULE_PAGED
@@ -2328,13 +2368,16 @@ TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
       "q_scale, "
       "float k_scale, float v_scale, Tensor(a!)? out=None"
       ") -> Tensor(a!)");
-  m.def(
-      "step5_dsa_fp8_prefill_paged(Tensor q, Tensor kv_cache, Tensor pages, "
-      "Tensor regions, Tensor positions, int region_block_size, int kv_seq_len, "
+  constexpr const char* paged_args =
+      "(Tensor q, Tensor kv_cache, Tensor pages, Tensor regions, "
+      "Tensor positions, int region_block_size, int kv_seq_len, "
       "float softmax_scale, float q_scale, float k_scale, float v_scale, "
-      "Tensor(a!)? out=None) -> Tensor(a!)");
+      "Tensor(a!)? out=None) -> Tensor(a!)";
+  m.def((std::string("step5_dsa_fp8_prefill_paged") + paged_args).c_str());
+  m.def((std::string("step5_dsa_fp8_prefill_paged.wide") + paged_args).c_str());
 }
 TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
   m.impl("step5_dsa_fp8_prefill", &step5_dsa_fp8::forward);
   m.impl("step5_dsa_fp8_prefill_paged", &step5_dsa_fp8::forward_paged);
+  m.impl("step5_dsa_fp8_prefill_paged.wide", &step5_dsa_fp8::forward_paged);
 }

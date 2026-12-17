@@ -384,7 +384,12 @@ class LayerScoreContext:
 
         if (
             mean.ndim != 3
-            or mean.shape[1] not in (2, 4, 8)
+            # The packer emits fixed 32-summary pages even when a physical
+            # cache block contains a different number of 8-token summaries.
+            or (
+                mean.shape[1] not in (2, 4)
+                and (mean.shape[1] < 8 or mean.shape[1] % 8 != 0)
+            )
             or mean.shape[2] != 256
             or mean.dtype
             != (torch.float16 if self.query.dtype == torch.float16 else torch.uint8)
@@ -421,7 +426,7 @@ class LayerScoreContext:
         from vllm_sail import _custom_ops
         from vllm_sail.utils.deep_select import is_deep_select_available
 
-        query, weights = self.query[:plan.rows], self.weights[:plan.rows]
+        query, weights = self.query[: plan.rows], self.weights[: plan.rows]
         if (
             query.stride(0) < 1024
             or query.stride(0) % 16
@@ -441,8 +446,16 @@ class LayerScoreContext:
         total = sum((end - first) * pitch for first, end, _, _, pitch in plan.buckets)
         output = torch.empty(total, device=query.device, dtype=torch.float32)
         op(
-            query, packed, weights, plan.lengths, plan.spans, output, plan.regions,
-            pages, plan.next_n, [value for bucket in plan.buckets for value in bucket],
+            query,
+            packed,
+            weights,
+            plan.lengths,
+            plan.spans,
+            output,
+            plan.regions,
+            pages,
+            plan.next_n,
+            [value for bucket in plan.buckets for value in bucket],
         )
         _STATS["layer_bucketed_launches"] += 1
         return output
@@ -543,10 +556,16 @@ class LayerScoreContext:
             if plan is None or plan.key != key:
                 bounds = getattr(self.metadata, _BUCKET_BOUNDS, None)
                 bucket_bounds = (
-                    bounds[1] if bounds is not None and bounds[0] is runtime[1] else None
+                    bounds[1]
+                    if bounds is not None and bounds[0] is runtime[1]
+                    else None
                 )
                 plan = LayerScorePlan(
-                    runtime, *self.contract, self.query, self.groups, self.mode,
+                    runtime,
+                    *self.contract,
+                    self.query,
+                    self.groups,
+                    self.mode,
                     bucket_bounds,
                 )
                 setattr(self.metadata, _LAYER_ATTRIBUTE, plan)

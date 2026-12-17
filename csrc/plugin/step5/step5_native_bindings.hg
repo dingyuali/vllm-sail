@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <string>
 #include "step5_native_checks.h"
 #include "step5_native_decode.cuh"
 
@@ -39,12 +40,16 @@ TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
   m.def("step5_dsa_native_prefill(Tensor query, Tensor cache, Tensor regions, Tensor table, "
         "Tensor owners, Tensor positions, Tensor tiles, Tensor(a!) output, int logical_regions, "
         "float scale, int query_tile=0) -> ()");
-  m.def("step5_dsa_native_decode(Tensor query, Tensor cache, Tensor regions, Tensor table, "
+  constexpr const char* decode_args =
+        "(Tensor query, Tensor cache, Tensor regions, Tensor table, "
         "Tensor positions, Tensor active, Tensor(a!) output, float scale, int query_len=1, "
         "bool clear_inactive=True, Tensor? gate=None, bool paired=True, bool preprepared=False, "
-        "Tensor? k_scale=None, Tensor? v_scale=None, bool fp8_mma=True) -> ()");
+        "Tensor? k_scale=None, Tensor? v_scale=None, bool fp8_mma=True) -> ()";
+  m.def((std::string("step5_dsa_native_decode") + decode_args).c_str());
+  m.def((std::string("step5_dsa_native_decode.wide") + decode_args).c_str());
 }
 TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
   m.impl("step5_dsa_native_prefill", &step5_native_bindings::prefill);
   m.impl("step5_dsa_native_decode", &step5_native_bindings::decode);
+  m.impl("step5_dsa_native_decode.wide", &step5_native_bindings::decode);
 }

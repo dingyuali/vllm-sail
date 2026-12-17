@@ -87,16 +87,19 @@ def _ref_sparse_decode(
     return out
 
 
-def _require_sm89_decode_op():
+def _require_sm89_decode_op(block_size=128):
     import torch
 
-    from vllm_sail import _custom_ops
+    from vllm_sail.models.step5.ops import dsa_native
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
         pytest.skip("Step-5 native FP8 DSA decode requires SM89 (Zhenwu M890)")
-    op = _custom_ops.step5_dsa_native_op("decode")
+    op = dsa_native.compiled_op("decode")
     if op is None:
         pytest.skip("step5_dsa_native_decode op is not compiled")
+    if block_size > 128:
+        op = dsa_native.compiled_op("decode_wide")
+        assert op is not None, "wide FP8 decode op is not compiled"
     return op
 
 
@@ -233,20 +236,25 @@ def test_step5_native_decode_fp8_parity(
         assert max_abs < 0.01 and cos > 0.9999, f"max_abs={max_abs}, cos={cos}"
 
 
-@pytest.mark.parametrize("rows", [32, 64])
-def test_step5_native_decode_fp8_fused_select_and_cudagraph(rows):
+@pytest.mark.parametrize(
+    "rows,block_size", [(32, 128), (64, 128), (32, 192), (32, 256)]
+)
+def test_step5_native_decode_fp8_fused_select_and_cudagraph(rows, block_size):
     import torch
     import torch.nn.functional as F
 
     from vllm_sail import _custom_ops
 
-    op = _require_sm89_decode_op()
+    op = _require_sm89_decode_op(block_size)
     sel_prep = _custom_ops.step5_dsa_decode_select_and_prepare_op()
     if sel_prep is None:
         pytest.skip("step5_dsa_decode_select_and_prepare op is not compiled")
+    if block_size > 128:
+        sel_prep = getattr(sel_prep, "wide", None)
+        assert sel_prep is not None, "wide fused decode selector is not compiled"
 
     torch.manual_seed(7)
-    heads, block_size, query_len = 16, 128, 2
+    heads, query_len = 16, 2
     score_regions = 16388
     pages_needed = (score_regions * 8 + block_size - 1) // block_size
     reqs = rows // query_len
@@ -254,7 +262,7 @@ def test_step5_native_decode_fp8_fused_select_and_cudagraph(rows):
         reqs * pages_needed + 8, 1, block_size, torch.float8_e4m3fn, paired_stride=True
     )
     q = torch.randn((rows, heads, 192), dtype=torch.bfloat16, device="cuda") * 0.5
-    block_table = torch.arange(
+    block_table = torch.randperm(
         reqs * pages_needed, dtype=torch.int32, device="cuda"
     ).view(reqs, pages_needed)
     scores = torch.randn((rows, score_regions), dtype=torch.float32, device="cuda")
@@ -294,7 +302,26 @@ def test_step5_native_decode_fp8_fused_select_and_cudagraph(rows):
         (True, (0.02, 0.999)),
     ):
         out_eager = torch.zeros_like(q)
+        out_raw = torch.zeros_like(q)
         out_graph = torch.zeros_like(q)
+        op(
+            q,
+            kv,
+            ref_regions,
+            block_table,
+            positions,
+            active,
+            out_raw,
+            scale,
+            query_len,
+            True,
+            gate,
+            True,
+            False,
+            k_scale,
+            v_scale,
+            fp8_mma,
+        )
         sel_prep(scores, current, kv, block_table, positions, active, packed, query_len)
         op(
             q,
@@ -324,6 +351,7 @@ def test_step5_native_decode_fp8_fused_select_and_cudagraph(rows):
         assert max_abs < max_tol and cos > min_cos, (
             f"fused long-history fp8_mma={fp8_mma}: max_abs={max_abs}, cos={cos}"
         )
+        torch.testing.assert_close(out_raw, out_eager, atol=max_tol, rtol=0.01)
 
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):

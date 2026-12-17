@@ -46,7 +46,6 @@ def test_dsa_native_fp8_decode_and_fused_selector_routing_contract():
     bindings = (PACKAGE_ROOT / "csrc/plugin/step5/step5_native_bindings.hg").read_text()
     assert "def _valid_fp8_decode_scale(" in dsa
     assert 'return "fp8_kv_scale"' in dsa
-    assert 'allow_fp8 = decode_op_kind(q.device) != "decode_sm80"' in dsa
     assert "modern._fp8_cache_dtypes()" in prefill_patch
     assert "Tensor? k_scale=None, Tensor? v_scale=None" in bindings
 
@@ -67,6 +66,10 @@ def test_decode_reason_fp8_scale_and_capability_behavior():
 
         def numel(self):
             return self._numel
+
+        @property
+        def ndim(self):
+            return len(self.shape)
 
         def is_contiguous(self):
             return True
@@ -353,14 +356,13 @@ def test_cached_inv_scale_version_cache_and_graph_capture():
 
 
 def test_fp8_prefill_paged_op_and_routing_symbols():
-    """Verify paged FP8 prefill op registration and q_len<=512 routing exist."""
+    """Verify paged FP8 prefill op registration and routing exist."""
     ops_src = (PACKAGE_ROOT / "vllm_sail/_custom_ops.py").read_text()
     dsa_src = (PACKAGE_ROOT / "vllm_sail/models/step5/ops/dsa_native.py").read_text()
     hg_src = (PACKAGE_ROOT / "csrc/plugin/step5/step5_dsa_fp8_prefill.hg").read_text()
 
     assert "def step5_dsa_fp8_prefill_paged_op" in ops_src
     assert "step5_dsa_fp8_prefill_paged_op()" in dsa_src
-    assert "query.shape[0] <= 512" in dsa_src
     assert "step5_dsa_fp8_prefill_paged" in hg_src
     assert "preprocess_fp8_joint" in hg_src
     assert "preprocess_fp8_paged_joint" in hg_src

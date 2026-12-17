@@ -6,6 +6,83 @@ import pytest
 pytestmark = [pytest.mark.ppu, pytest.mark.cap89]
 
 
+@pytest.mark.parametrize("block_size", [128, 256, 384, 512, 1024])
+def test_prefill_score_v2_packs_large_blocks(monkeypatch, block_size):
+    from types import SimpleNamespace
+
+    import torch
+    from vllm.models.step5.nvidia.flashinfer_sparse import Step5FlashInferSparse
+
+    from vllm_sail import _custom_ops
+    from vllm_sail.models.step5.ops.score_pipeline import LayerScoreContext
+    from vllm_sail.models.step5.ops.sparse_attention_opt import grouped_paged_logits
+
+    if _custom_ops.step5_dsa_prefill_score_native_op() is None:
+        pytest.skip("step5_dsa_prefill_score_native op not compiled")
+
+    # The same logical history is placed in different physical pages, with
+    # a strided cache, reversed page IDs, and a partial final score page.
+    regions = 8191
+    history = torch.arange(8192 * 256, device="cuda", dtype=torch.int32)
+    history = ((history // 256 + history % 256) % 120).to(torch.uint8).view(-1, 256)
+    torch.manual_seed(31)
+    query = (torch.randn(512, 1, 4, 256, device="cuda") / 8).to(torch.float8_e4m3fn)
+    weights = torch.randn(512, 1, 4, device="cuda")
+    lengths = torch.arange(regions - 511, regions + 1, device="cuda", dtype=torch.int32)
+    spans = torch.tensor(
+        [(row, 16, 0) for row in range(0, 512, 16)], device="cuda", dtype=torch.int32
+    )
+    native = _custom_ops.step5_dsa_prefill_score_native
+    calls = []
+
+    def record(*args):
+        calls.append(args[1])
+        return native(*args)
+
+    monkeypatch.setattr(_custom_ops, "step5_dsa_prefill_score_native", record)
+    adapter = object()
+    original_pack = Step5FlashInferSparse.pack_summaries
+    expected = None
+    for summaries in (8, block_size // 8):
+        count = (history.shape[0] + summaries - 1) // summaries
+        mean = torch.zeros(count, summaries + 1, 256, device="cuda", dtype=torch.uint8)
+        mean = mean[:, :summaries]
+        table = torch.arange(count - 1, -1, -1, device="cuda", dtype=torch.int32)[None]
+        logical = torch.zeros_like(mean)
+        logical.view(-1, 256)[: history.shape[0]].copy_(history)
+        mean.index_copy_(0, table[0].long(), logical)
+        impl = SimpleNamespace(
+            adapter=adapter, summary_cache=SimpleNamespace(mean=mean)
+        )
+        meta = SimpleNamespace(block_table=table, num_actual_reqs=1)
+        context = LayerScoreContext(impl, meta, query, None, 1)
+        context.group = 0
+        context.runtime = (None, None, regions)
+        packed, pages = context.pack(original_pack, adapter, mean, table, regions)
+        assert context.rejected is None
+        assert context.packed[0] is packed
+        assert context.pack(original_pack, adapter, mean, table, regions)[0] is packed
+        assert pages == 256
+        scores = grouped_paged_logits(
+            query,
+            weights,
+            packed,
+            lengths,
+            spans,
+            regions,
+            pages,
+            4,
+            1,
+            unit_scales_h4=True,
+        )
+        assert calls[-1] is packed
+        if expected is None:
+            expected = packed, scores
+        else:
+            torch.testing.assert_close(packed, expected[0], atol=0, rtol=0)
+            torch.testing.assert_close(scores, expected[1], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     ("rows", "regions", "next_n"), [(8192, 4096, 2), (8192, 4095, 1), (8160, 4096, 2)]
 )
@@ -141,9 +218,9 @@ def test_prefill_score_native_unaligned_width(monkeypatch, regions):
         .to(torch.float8_e4m3fn)
         .view(torch.uint8)
     )
-    packed[:, 8192:] = torch.ones(
-        pages, 32, device="cuda", dtype=torch.float32
-    ).view(torch.uint8)
+    packed[:, 8192:] = torch.ones(pages, 32, device="cuda", dtype=torch.float32).view(
+        torch.uint8
+    )
     lengths = torch.tensor(
         [0, 1, 15, 16, 17, 511, 512, 513, regions - 3, regions - 1, regions] * 3
         + [7, 1023],
