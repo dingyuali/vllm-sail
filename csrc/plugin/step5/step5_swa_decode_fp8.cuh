@@ -55,15 +55,22 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_fp8_kernel(Args p) {
   const int32_t* tbl = p.table + int64_t(request) * p.table_stride;
 
   if (p_start <= p_end && warp == 0) {
-    const int phys0 = load_phys_page(tbl, p_start, p.table_width, p.num_pages);
-    copy_page64_fp8(&sk[0][0][0][0], k_u8 + int64_t(phys0) * p.kp, p.kt);
+    int phys0, tok0;
+    resolve_page64(tbl, p_start, p.table_width, p.num_pages,
+                   p.sub_pages_per_block, phys0, tok0);
+    copy_page64_fp8(&sk[0][0][0][0],
+                    k_u8 + int64_t(phys0) * p.kp + int64_t(tok0) * p.kt, p.kt);
     asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
-    copy_page64_fp8(&sv[0][0][0][0], v_u8 + int64_t(phys0) * p.vp, p.vt);
+    copy_page64_fp8(&sv[0][0][0][0],
+                    v_u8 + int64_t(phys0) * p.vp + int64_t(tok0) * p.vt, p.vt);
     asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     if (p_start + 1 <= p_end) {
-      const int phys1 =
-          load_phys_page(tbl, p_start + 1, p.table_width, p.num_pages);
-      copy_page64_fp8(&sk[1][0][0][0], k_u8 + int64_t(phys1) * p.kp, p.kt);
+      int phys1, tok1;
+      resolve_page64(tbl, p_start + 1, p.table_width, p.num_pages,
+                     p.sub_pages_per_block, phys1, tok1);
+      copy_page64_fp8(&sk[1][0][0][0],
+                      k_u8 + int64_t(phys1) * p.kp + int64_t(tok1) * p.kt,
+                      p.kt);
       asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     }
   }
@@ -109,25 +116,33 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_fp8_kernel(Args p) {
       const int cube = pair >> 1;
       const int base = (pair & 1) * 16;
       const int chunk = ((base + b_col) >> 3) ^ swz;
+      MmaOperand key[kNT];
 #pragma unroll
       for (int t = 0; t < kNT; ++t) {
-        MmaOperand key;
-        ldm_x4_u16(key,
+        ldm_x4_u16(key[t],
                    &sk[cur][cube][(2 * t + (lu >> 1)) * 8 + lr][chunk * 8]);
-        mma_fp8(scores[t], qfrag[pair], key, scores[t]);
+      }
+#pragma unroll
+      for (int t = 0; t < kNT; ++t) {
+        mma_fp8(scores[t], qfrag[pair], key[t], scores[t]);
       }
     }
 
     if (warp == 0 && has_next) {
-      const int phys_n =
-          load_phys_page(tbl, pg + 1, p.table_width, p.num_pages);
-      copy_page64_fp8(&sv[nxt][0][0][0], v_u8 + int64_t(phys_n) * p.vp, p.vt);
+      int phys_n, tok_n;
+      resolve_page64(tbl, pg + 1, p.table_width, p.num_pages,
+                     p.sub_pages_per_block, phys_n, tok_n);
+      copy_page64_fp8(&sv[nxt][0][0][0],
+                      v_u8 + int64_t(phys_n) * p.vp + int64_t(tok_n) * p.vt,
+                      p.vt);
       asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     }
 
     const int begin = pg << 6;
+    const bool valid_page = is_valid_page64(tbl, pg, p.table_width, p.num_pages,
+                                            p.sub_pages_per_block);
     float peak[2] = {-INFINITY, -INFINITY};
-    if (begin >= lo && begin + 63 <= pos) {
+    if (valid_page && begin >= lo && begin + 63 <= pos) {
 #pragma unroll
       for (int t = 0; t < kNT; ++t) {
 #pragma unroll
@@ -143,28 +158,36 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_fp8_kernel(Args p) {
         for (int i = 0; i < 8; ++i) {
           const int col = begin + (2 * t + (i >> 2)) * 8 + 2 * t0 + (i & 1);
           const int tau = (i >> 1) & 1;
-          const float x =
-              (col >= lo && col <= pos) ? scores[t].x[i] : -INFINITY;
+          const float x = (valid_page && col >= lo && col <= pos)
+                              ? scores[t].x[i]
+                              : -INFINITY;
           scores[t].x[i] = x;
           peak[tau] = fmaxf(peak[tau], x);
         }
       }
     }
 
-    float rescale[2];
+    if (step == 0) {
 #pragma unroll
-    for (int tau = 0; tau < 2; ++tau) {
-      const float tile_peak = head_max(peak[tau]) * scale2[tau];
-      const float next = fmaxf(maximum[tau], tile_peak);
-      rescale[tau] = (next > -INFINITY) ? __exp2f(maximum[tau] - next) : 1.f;
-      denom[tau] *= rescale[tau];
-      maximum[tau] = next;
-    }
+      for (int tau = 0; tau < 2; ++tau) {
+        maximum[tau] = head_max(peak[tau]) * scale2[tau];
+      }
+    } else {
+      float rescale[2];
 #pragma unroll
-    for (int d = 0; d < kHeadMmaTiles; ++d) {
+      for (int tau = 0; tau < 2; ++tau) {
+        const float tile_peak = head_max(peak[tau]) * scale2[tau];
+        const float next = fmaxf(maximum[tau], tile_peak);
+        rescale[tau] = (next > -INFINITY) ? __exp2f(maximum[tau] - next) : 1.f;
+        denom[tau] *= rescale[tau];
+        maximum[tau] = next;
+      }
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        output[d].x[i] *= rescale[(i >> 1) & 1];
+      for (int d = 0; d < kHeadMmaTiles; ++d) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          output[d].x[i] *= rescale[(i >> 1) & 1];
+        }
       }
     }
 
@@ -210,9 +233,12 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_fp8_kernel(Args p) {
     }
 
     if (warp == 0 && (pg + 2 <= p_end)) {
-      const int phys_n2 =
-          load_phys_page(tbl, pg + 2, p.table_width, p.num_pages);
-      copy_page64_fp8(&sk[cur][0][0][0], k_u8 + int64_t(phys_n2) * p.kp, p.kt);
+      int phys_n2, tok_n2;
+      resolve_page64(tbl, pg + 2, p.table_width, p.num_pages,
+                     p.sub_pages_per_block, phys_n2, tok_n2);
+      copy_page64_fp8(&sk[cur][0][0][0],
+                      k_u8 + int64_t(phys_n2) * p.kp + int64_t(tok_n2) * p.kt,
+                      p.kt);
       asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     }
 
@@ -320,12 +346,14 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_fp8_kernel(
   const int32_t* tbl = p.table + int64_t(request) * p.table_stride;
 
   if (has_work && tok_id == 0) {
-    const int phys0 = load_phys_page(tbl, my_p0, p.table_width, p.num_pages);
+    int phys0, tok0;
+    resolve_page64(tbl, my_p0, p.table_width, p.num_pages,
+                   p.sub_pages_per_block, phys0, tok0);
     copy_page64_fp8(&smem.kv.kv_buf[split_id][0][0][0][0],
-                    k_u8 + int64_t(phys0) * p.kp, p.kt);
+                    k_u8 + int64_t(phys0) * p.kp + int64_t(tok0) * p.kt, p.kt);
     asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     copy_page64_fp8(&smem.kv.kv_buf[split_id][1][0][0][0],
-                    v_u8 + int64_t(phys0) * p.vp, p.vt);
+                    v_u8 + int64_t(phys0) * p.vp + int64_t(tok0) * p.vt, p.vt);
     asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
   }
 
@@ -344,7 +372,7 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_fp8_kernel(
   const float scale2[2] = {p.scale * q_scale[0] * k_scale * kLog2e,
                            p.scale * q_scale[1] * k_scale * kLog2e};
 
-  for (int pg = my_p0; pg <= p_end_all; pg += Split) {
+  for (int pg = my_p0, it = 0; pg <= p_end_all; pg += Split, ++it) {
     const int next_pg = pg + Split;
     const bool has_next = (next_pg <= p_end_all);
 
@@ -361,30 +389,38 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_fp8_kernel(
       const int cube = pair >> 1;
       const int base = (pair & 1) * 16;
       const int chunk = ((base + b_col) >> 3) ^ swz;
+      MmaOperand key[kNT];
 #pragma unroll
       for (int t = 0; t < kNT; ++t) {
-        MmaOperand key;
         ldm_x4_u16(
-            key, &smem.kv.kv_buf[split_id][0][cube][(2 * t + (lu >> 1)) * 8 + lr]
-                                [chunk * 8]);
-        mma_fp8(scores[t], qfrag[pair], key, scores[t]);
+            key[t],
+            &smem.kv.kv_buf[split_id][0][cube][(2 * t + (lu >> 1)) * 8 + lr]
+                           [chunk * 8]);
+      }
+#pragma unroll
+      for (int t = 0; t < kNT; ++t) {
+        mma_fp8(scores[t], qfrag[pair], key[t], scores[t]);
       }
     }
 
     if (has_next) {
       sync_split<Pack>(split_id);
       if (tok_id == 0) {
-        const int phys_n =
-            load_phys_page(tbl, next_pg, p.table_width, p.num_pages);
+        int phys_n, tok_n;
+        resolve_page64(tbl, next_pg, p.table_width, p.num_pages,
+                       p.sub_pages_per_block, phys_n, tok_n);
         copy_page64_fp8(&smem.kv.kv_buf[split_id][0][0][0][0],
-                        k_u8 + int64_t(phys_n) * p.kp, p.kt);
+                        k_u8 + int64_t(phys_n) * p.kp + int64_t(tok_n) * p.kt,
+                        p.kt);
         asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
       }
     }
 
     const int begin = pg << 6;
+    const bool valid_page = is_valid_page64(tbl, pg, p.table_width, p.num_pages,
+                                            p.sub_pages_per_block);
     float peak[2] = {-INFINITY, -INFINITY};
-    if (begin >= lo && begin + 63 <= pos) {
+    if (valid_page && begin >= lo && begin + 63 <= pos) {
 #pragma unroll
       for (int t = 0; t < kNT; ++t) {
 #pragma unroll
@@ -400,28 +436,36 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_fp8_kernel(
         for (int i = 0; i < 8; ++i) {
           const int col = begin + (2 * t + (i >> 2)) * 8 + 2 * t0 + (i & 1);
           const int tau = (i >> 1) & 1;
-          const float x =
-              (col >= lo && col <= pos) ? scores[t].x[i] : -INFINITY;
+          const float x = (valid_page && col >= lo && col <= pos)
+                              ? scores[t].x[i]
+                              : -INFINITY;
           scores[t].x[i] = x;
           peak[tau] = fmaxf(peak[tau], x);
         }
       }
     }
 
-    float rescale[2];
+    if (it == 0) {
 #pragma unroll
-    for (int tau = 0; tau < 2; ++tau) {
-      const float tile_peak = head_max(peak[tau]) * scale2[tau];
-      const float next = fmaxf(maximum[tau], tile_peak);
-      rescale[tau] = (next > -INFINITY) ? __exp2f(maximum[tau] - next) : 1.f;
-      denom[tau] *= rescale[tau];
-      maximum[tau] = next;
-    }
+      for (int tau = 0; tau < 2; ++tau) {
+        maximum[tau] = head_max(peak[tau]) * scale2[tau];
+      }
+    } else {
+      float rescale[2];
 #pragma unroll
-    for (int d = 0; d < kHeadMmaTiles; ++d) {
+      for (int tau = 0; tau < 2; ++tau) {
+        const float tile_peak = head_max(peak[tau]) * scale2[tau];
+        const float next = fmaxf(maximum[tau], tile_peak);
+        rescale[tau] = (next > -INFINITY) ? __exp2f(maximum[tau] - next) : 1.f;
+        denom[tau] *= rescale[tau];
+        maximum[tau] = next;
+      }
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        output[d].x[i] *= rescale[(i >> 1) & 1];
+      for (int d = 0; d < kHeadMmaTiles; ++d) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          output[d].x[i] *= rescale[(i >> 1) & 1];
+        }
       }
     }
 
@@ -485,10 +529,12 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_fp8_kernel(
     if (has_next) {
       sync_split<Pack>(split_id);
       if (tok_id == 0) {
-        const int phys_n =
-            load_phys_page(tbl, next_pg, p.table_width, p.num_pages);
+        int phys_n, tok_n;
+        resolve_page64(tbl, next_pg, p.table_width, p.num_pages,
+                       p.sub_pages_per_block, phys_n, tok_n);
         copy_page64_fp8(&smem.kv.kv_buf[split_id][1][0][0][0],
-                        v_u8 + int64_t(phys_n) * p.vp, p.vt);
+                        v_u8 + int64_t(phys_n) * p.vp + int64_t(tok_n) * p.vt,
+                        p.vt);
         asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
       }
     }
@@ -609,15 +655,22 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_fp8_f16_kernel(Args 
   const int32_t* tbl = p.table + int64_t(request) * p.table_stride;
 
   if (p_start <= p_end && warp == 0) {
-    const int phys0 = load_phys_page(tbl, p_start, p.table_width, p.num_pages);
-    copy_page64_fp8(&sk[0][0][0][0], k_u8 + int64_t(phys0) * p.kp, p.kt);
+    int phys0, tok0;
+    resolve_page64(tbl, p_start, p.table_width, p.num_pages,
+                   p.sub_pages_per_block, phys0, tok0);
+    copy_page64_fp8(&sk[0][0][0][0],
+                    k_u8 + int64_t(phys0) * p.kp + int64_t(tok0) * p.kt, p.kt);
     asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
-    copy_page64_fp8(&sv[0][0][0][0], v_u8 + int64_t(phys0) * p.vp, p.vt);
+    copy_page64_fp8(&sv[0][0][0][0],
+                    v_u8 + int64_t(phys0) * p.vp + int64_t(tok0) * p.vt, p.vt);
     asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     if (p_start + 1 <= p_end) {
-      const int phys1 =
-          load_phys_page(tbl, p_start + 1, p.table_width, p.num_pages);
-      copy_page64_fp8(&sk[1][0][0][0], k_u8 + int64_t(phys1) * p.kp, p.kt);
+      int phys1, tok1;
+      resolve_page64(tbl, p_start + 1, p.table_width, p.num_pages,
+                     p.sub_pages_per_block, phys1, tok1);
+      copy_page64_fp8(&sk[1][0][0][0],
+                      k_u8 + int64_t(phys1) * p.kp + int64_t(tok1) * p.kt,
+                      p.kt);
       asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     }
   }
@@ -688,15 +741,20 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_fp8_f16_kernel(Args 
     }
 
     if (warp == 0 && has_next) {
-      const int phys_n =
-          load_phys_page(tbl, pg + 1, p.table_width, p.num_pages);
-      copy_page64_fp8(&sv[nxt][0][0][0], v_u8 + int64_t(phys_n) * p.vp, p.vt);
+      int phys_n, tok_n;
+      resolve_page64(tbl, pg + 1, p.table_width, p.num_pages,
+                     p.sub_pages_per_block, phys_n, tok_n);
+      copy_page64_fp8(&sv[nxt][0][0][0],
+                      v_u8 + int64_t(phys_n) * p.vp + int64_t(tok_n) * p.vt,
+                      p.vt);
       asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     }
 
     const int begin = pg << 6;
+    const bool valid_page = is_valid_page64(tbl, pg, p.table_width, p.num_pages,
+                                            p.sub_pages_per_block);
     float peak[2] = {-INFINITY, -INFINITY};
-    if (begin >= lo && begin + 63 <= pos) {
+    if (valid_page && begin >= lo && begin + 63 <= pos) {
 #pragma unroll
       for (int t = 0; t < kNT; ++t) {
 #pragma unroll
@@ -712,28 +770,36 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_fp8_f16_kernel(Args 
         for (int i = 0; i < 8; ++i) {
           const int col = begin + (2 * t + (i >> 2)) * 8 + 2 * t0 + (i & 1);
           const int tau = (i >> 1) & 1;
-          const float x =
-              (col >= lo && col <= pos) ? scores[t].x[i] : -INFINITY;
+          const float x = (valid_page && col >= lo && col <= pos)
+                              ? scores[t].x[i]
+                              : -INFINITY;
           scores[t].x[i] = x;
           peak[tau] = fmaxf(peak[tau], x);
         }
       }
     }
 
-    float rescale[2];
+    if (step == 0) {
 #pragma unroll
-    for (int tau = 0; tau < 2; ++tau) {
-      const float tile_peak = head_max(peak[tau]) * scale2;
-      const float next = fmaxf(maximum[tau], tile_peak);
-      rescale[tau] = (next > -INFINITY) ? __exp2f(maximum[tau] - next) : 1.f;
-      denom[tau] *= rescale[tau];
-      maximum[tau] = next;
-    }
+      for (int tau = 0; tau < 2; ++tau) {
+        maximum[tau] = head_max(peak[tau]) * scale2;
+      }
+    } else {
+      float rescale[2];
 #pragma unroll
-    for (int d = 0; d < kHeadMmaTiles; ++d) {
+      for (int tau = 0; tau < 2; ++tau) {
+        const float tile_peak = head_max(peak[tau]) * scale2;
+        const float next = fmaxf(maximum[tau], tile_peak);
+        rescale[tau] = (next > -INFINITY) ? __exp2f(maximum[tau] - next) : 1.f;
+        denom[tau] *= rescale[tau];
+        maximum[tau] = next;
+      }
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        output[d].x[i] *= rescale[(i >> 1) & 1];
+      for (int d = 0; d < kHeadMmaTiles; ++d) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          output[d].x[i] *= rescale[(i >> 1) & 1];
+        }
       }
     }
 
@@ -768,9 +834,12 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_fp8_f16_kernel(Args 
     }
 
     if (warp == 0 && (pg + 2 <= p_end)) {
-      const int phys_n2 =
-          load_phys_page(tbl, pg + 2, p.table_width, p.num_pages);
-      copy_page64_fp8(&sk[cur][0][0][0], k_u8 + int64_t(phys_n2) * p.kp, p.kt);
+      int phys_n2, tok_n2;
+      resolve_page64(tbl, pg + 2, p.table_width, p.num_pages,
+                     p.sub_pages_per_block, phys_n2, tok_n2);
+      copy_page64_fp8(&sk[cur][0][0][0],
+                      k_u8 + int64_t(phys_n2) * p.kp + int64_t(tok_n2) * p.kt,
+                      p.kt);
       asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     }
 
@@ -874,12 +943,14 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_fp8_f16_kerne
   const int32_t* tbl = p.table + int64_t(request) * p.table_stride;
 
   if (has_work && tok_id == 0) {
-    const int phys0 = load_phys_page(tbl, my_p0, p.table_width, p.num_pages);
+    int phys0, tok0;
+    resolve_page64(tbl, my_p0, p.table_width, p.num_pages,
+                   p.sub_pages_per_block, phys0, tok0);
     copy_page64_fp8(&smem.kv.kv_buf[split_id][0][0][0][0],
-                    k_u8 + int64_t(phys0) * p.kp, p.kt);
+                    k_u8 + int64_t(phys0) * p.kp + int64_t(tok0) * p.kt, p.kt);
     asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     copy_page64_fp8(&smem.kv.kv_buf[split_id][1][0][0][0],
-                    v_u8 + int64_t(phys0) * p.vp, p.vt);
+                    v_u8 + int64_t(phys0) * p.vp + int64_t(tok0) * p.vt, p.vt);
     asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
   }
 
@@ -911,7 +982,7 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_fp8_f16_kerne
   const float v_scale = p.v_scale_ptr ? *p.v_scale_ptr : 1.f;
   const float scale2 = p.scale * k_scale * kLog2e;
 
-  for (int pg = my_p0; pg <= p_end_all; pg += Split) {
+  for (int pg = my_p0, it = 0; pg <= p_end_all; pg += Split, ++it) {
     const int next_pg = pg + Split;
     const bool has_next = (next_pg <= p_end_all);
 
@@ -943,17 +1014,21 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_fp8_f16_kerne
     if (has_next) {
       sync_split<Pack>(split_id);
       if (tok_id == 0) {
-        const int phys_n =
-            load_phys_page(tbl, next_pg, p.table_width, p.num_pages);
+        int phys_n, tok_n;
+        resolve_page64(tbl, next_pg, p.table_width, p.num_pages,
+                       p.sub_pages_per_block, phys_n, tok_n);
         copy_page64_fp8(&smem.kv.kv_buf[split_id][0][0][0][0],
-                        k_u8 + int64_t(phys_n) * p.kp, p.kt);
+                        k_u8 + int64_t(phys_n) * p.kp + int64_t(tok_n) * p.kt,
+                        p.kt);
         asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
       }
     }
 
     const int begin = pg << 6;
+    const bool valid_page = is_valid_page64(tbl, pg, p.table_width, p.num_pages,
+                                            p.sub_pages_per_block);
     float peak[2] = {-INFINITY, -INFINITY};
-    if (begin >= lo && begin + 63 <= pos) {
+    if (valid_page && begin >= lo && begin + 63 <= pos) {
 #pragma unroll
       for (int t = 0; t < kNT; ++t) {
 #pragma unroll
@@ -969,28 +1044,36 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_fp8_f16_kerne
         for (int i = 0; i < 8; ++i) {
           const int col = begin + (2 * t + (i >> 2)) * 8 + 2 * t0 + (i & 1);
           const int tau = (i >> 1) & 1;
-          const float x =
-              (col >= lo && col <= pos) ? scores[t].x[i] : -INFINITY;
+          const float x = (valid_page && col >= lo && col <= pos)
+                              ? scores[t].x[i]
+                              : -INFINITY;
           scores[t].x[i] = x;
           peak[tau] = fmaxf(peak[tau], x);
         }
       }
     }
 
-    float rescale[2];
+    if (it == 0) {
 #pragma unroll
-    for (int tau = 0; tau < 2; ++tau) {
-      const float tile_peak = head_max(peak[tau]) * scale2;
-      const float next = fmaxf(maximum[tau], tile_peak);
-      rescale[tau] = (next > -INFINITY) ? __exp2f(maximum[tau] - next) : 1.f;
-      denom[tau] *= rescale[tau];
-      maximum[tau] = next;
-    }
+      for (int tau = 0; tau < 2; ++tau) {
+        maximum[tau] = head_max(peak[tau]) * scale2;
+      }
+    } else {
+      float rescale[2];
 #pragma unroll
-    for (int d = 0; d < kHeadMmaTiles; ++d) {
+      for (int tau = 0; tau < 2; ++tau) {
+        const float tile_peak = head_max(peak[tau]) * scale2;
+        const float next = fmaxf(maximum[tau], tile_peak);
+        rescale[tau] = (next > -INFINITY) ? __exp2f(maximum[tau] - next) : 1.f;
+        denom[tau] *= rescale[tau];
+        maximum[tau] = next;
+      }
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        output[d].x[i] *= rescale[(i >> 1) & 1];
+      for (int d = 0; d < kHeadMmaTiles; ++d) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          output[d].x[i] *= rescale[(i >> 1) & 1];
+        }
       }
     }
 
@@ -1040,10 +1123,12 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_fp8_f16_kerne
     if (has_next) {
       sync_split<Pack>(split_id);
       if (tok_id == 0) {
-        const int phys_n =
-            load_phys_page(tbl, next_pg, p.table_width, p.num_pages);
+        int phys_n, tok_n;
+        resolve_page64(tbl, next_pg, p.table_width, p.num_pages,
+                       p.sub_pages_per_block, phys_n, tok_n);
         copy_page64_fp8(&smem.kv.kv_buf[split_id][1][0][0][0],
-                        v_u8 + int64_t(phys_n) * p.vp, p.vt);
+                        v_u8 + int64_t(phys_n) * p.vp + int64_t(tok_n) * p.vt,
+                        p.vt);
         asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
       }
     }

@@ -101,6 +101,14 @@ def install() -> None:
             if query_len == 1
             else 2 <= query_len <= 4 and 40 <= tokens <= 76 and splits == 1
         )
+        # Small Q2 batches otherwise use the upstream split-window kernel.
+        compact_q2 = (
+            query_len == 2
+            and pack == 1
+            and splits in (1, 2)
+            and 32 <= tokens < 40
+            and envs.VLLM_SAIL_STEP5_DSA_COMPACT_SUMMARY
+        )
         # For larger verify batches, reuse K/V across four adjacent tokens.
         packed = query_len == pack == 4 and 128 <= tokens <= 256 and splits in (1, 2)
         # Two-token tiles avoid the third MMA tile for a one-token tail and
@@ -118,11 +126,16 @@ def install() -> None:
             )
         )
         if (
-            (unpacked or packed or paired)
+            tokens > 0
+            and query_len > 0
             and tokens % query_len == 0
             and window == 512
             and query.shape[1:] == (16, 192)
-            and key_cache.shape[1:] == value_cache.shape[1:] == (64, 1, 192)
+            and len(key_cache.shape) == 4
+            and key_cache.shape[1:] == value_cache.shape[1:]
+            and key_cache.shape[1] >= 64
+            and key_cache.shape[1] % 64 == 0
+            and key_cache.shape[2:] == (1, 192)
             and query.dtype
             == key_cache.dtype
             == value_cache.dtype
@@ -136,23 +149,35 @@ def install() -> None:
             and block_table.stride(-1) == 1
             and current_platform.has_device_capability(89)
         ):
-            from vllm_sail.models.step5.ops.swa_decode import run_mtp_swa
+            from vllm_sail.models.step5.ops import swa_decode as sail_swa
 
-            kernel_pack = 2 if paired else pack
-            return run_mtp_swa(
-                query,
-                key_cache,
-                value_cache,
-                block_table,
-                seq_lens,
-                gate,
-                output,
-                scale,
-                query_len,
-                pack=kernel_pack,
-                tile=128 if kernel_pack == 4 else 256,
-                warps=8 if kernel_pack > 1 else 4,
+            native_op_fn = getattr(sail_swa, "_native_swa_op", None)
+            select_fn = getattr(sail_swa, "_select_native_plan", None)
+            native_eligible = (
+                native_op_fn is not None
+                and select_fn is not None
+                and native_op_fn() is not None
+                and gate is not None
+                and seq_lens is not None
+                and select_fn(query, gate, block_table, seq_lens, query_len, out=output)
+                is not None
             )
+            if unpacked or compact_q2 or packed or paired or native_eligible:
+                kernel_pack = 2 if paired else pack
+                return sail_swa.run_mtp_swa(
+                    query,
+                    key_cache,
+                    value_cache,
+                    block_table,
+                    seq_lens,
+                    gate,
+                    output,
+                    scale,
+                    query_len,
+                    pack=kernel_pack,
+                    tile=128 if kernel_pack == 4 else 256,
+                    warps=8 if kernel_pack > 1 else 4,
+                )
         return original_swa(
             query,
             key_cache,
@@ -219,30 +244,29 @@ def install() -> None:
         @patch(
             sparse_attention.__name__,
             "Step5SplitKVFlashAttentionImpl.forward_with_headwise_gate",
-            reason="Dispatch FP8 KV SWA decode to native HGGC FP8 kernel and quantize query on FA3 prefill fallback.",
+            reason="Dispatch FP8 KV SWA decode and eligible FP8/BF16 SWA prefill to native HGGC gated kernels.",
             affected_versions=">=0.33.0,<0.34.0",
-            remove_when="Upstream supports FP8 KV in gated SWA decode and prefill fallback.",
+            remove_when="Upstream supports FP8 KV and fused SWA prefill gating on SM89.",
         )
         @functools.wraps(orig_fwd_gated)
         def forward_with_headwise_gate(
             self, layer, query, key, value, kv_cache, attn_metadata, output, gate
         ):
-            if not sparse_attention.is_quantized_kv_cache(self.kv_cache_dtype):
-                return orig_fwd_gated(
-                    self, layer, query, key, value, kv_cache, attn_metadata, output, gate
-                )
-            # PPU MODIFICATION: begin — FP8 KV path: try native HGGC FP8 SWA decode
-            # for uniform decode/MTP batches, else quantize query for FA3 prefill.
-            if (
+            # PPU MODIFICATION: begin — route eligible FP8/BF16 SWA prefill and
+            # FP8 SWA decode to native HGGC gated kernels on M890 (SM89).
+            is_fp8_kv = sparse_attention.is_quantized_kv_cache(self.kv_cache_dtype)
+            base_ok = (
                 attn_metadata is not None
                 and attn_metadata.num_actual_tokens
                 and self.dcp_world_size == 1
                 and self.attn_type == sparse_attention.AttentionType.DECODER
                 and attn_metadata.causal is True
-                and query.dtype == torch.bfloat16
                 and gate.dtype == torch.bfloat16
                 and attn_metadata.max_num_splits <= 1
                 and attn_metadata.max_seq_len > 0
+                and not getattr(attn_metadata, "use_cascade", False)
+                and getattr(attn_metadata, "mm_prefix_query_range_tensor", None) is None
+                and getattr(self, "sinks", None) is None
                 and self.alibi_slopes is None
                 and self.logits_soft_cap == 0
                 and self.sliding_window is not None
@@ -251,30 +275,101 @@ def install() -> None:
                 and self.head_size == 192
                 and self.num_heads == 16
                 and self.num_kv_heads == 1
-                and attn_metadata.max_query_len <= 4
-                and attn_metadata.num_actual_tokens
-                == attn_metadata.seq_lens.shape[0] * attn_metadata.max_query_len
                 and current_platform.has_device_capability(89)
-            ):
-                from vllm_sail.models.step5.ops.swa_decode import run_native_fp8_swa
-
-                n = attn_metadata.num_actual_tokens
-                key_cache, value_cache = self._split_kv_cache(kv_cache)
-                requests = attn_metadata.seq_lens.shape[0]
-                if run_native_fp8_swa(
-                    query[:n],
-                    key_cache,
-                    value_cache,
-                    attn_metadata.block_table[:requests],
-                    attn_metadata.seq_lens,
-                    gate[:n],
-                    output[:n],
-                    self.scale,
-                    attn_metadata.max_query_len,
-                    layer._k_scale,
-                    layer._v_scale,
+            )
+            if not is_fp8_kv:
+                if (
+                    base_ok
+                    and query.dtype == torch.bfloat16
+                    and (
+                        attn_metadata.max_query_len > 4
+                        or attn_metadata.num_actual_tokens
+                        != attn_metadata.seq_lens.shape[0] * attn_metadata.max_query_len
+                    )
+                    and getattr(attn_metadata, "query_start_loc", None) is not None
                 ):
-                    return output
+                    requests = attn_metadata.seq_lens.shape[0]
+                    q_start_loc = attn_metadata.query_start_loc
+                    if q_start_loc.shape[0] >= requests + 1:
+                        from vllm_sail.models.step5.ops.swa_decode import (
+                            run_native_swa_prefill,
+                        )
+
+                        n = attn_metadata.num_actual_tokens
+                        key_cache, value_cache = self._split_kv_cache(kv_cache)
+                        if run_native_swa_prefill(
+                            query[:n],
+                            key_cache,
+                            value_cache,
+                            attn_metadata.block_table[:requests],
+                            q_start_loc[: requests + 1],
+                            attn_metadata.seq_lens,
+                            gate[:n],
+                            output[:n],
+                            self.scale,
+                            attn_metadata.max_query_len,
+                        ):
+                            return output
+                return orig_fwd_gated(
+                    self,
+                    layer,
+                    query,
+                    key,
+                    value,
+                    kv_cache,
+                    attn_metadata,
+                    output,
+                    gate,
+                )
+
+            if base_ok and self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+                n = attn_metadata.num_actual_tokens
+                requests = attn_metadata.seq_lens.shape[0]
+                key_cache, value_cache = self._split_kv_cache(kv_cache)
+                if (
+                    query.dtype == torch.bfloat16
+                    and attn_metadata.max_query_len <= 4
+                    and n == requests * attn_metadata.max_query_len
+                ):
+                    from vllm_sail.models.step5.ops.swa_decode import run_native_fp8_swa
+
+                    if run_native_fp8_swa(
+                        query[:n],
+                        key_cache,
+                        value_cache,
+                        attn_metadata.block_table[:requests],
+                        attn_metadata.seq_lens,
+                        gate[:n],
+                        output[:n],
+                        self.scale,
+                        attn_metadata.max_query_len,
+                        layer._k_scale,
+                        layer._v_scale,
+                    ):
+                        return output
+                elif getattr(attn_metadata, "query_start_loc", None) is not None:
+                    q_start_loc = attn_metadata.query_start_loc
+                    if q_start_loc.shape[0] >= requests + 1:
+                        from vllm_sail.models.step5.ops.swa_decode import (
+                            run_native_swa_prefill,
+                        )
+
+                        if run_native_swa_prefill(
+                            query[:n],
+                            key_cache,
+                            value_cache,
+                            attn_metadata.block_table[:requests],
+                            q_start_loc[: requests + 1],
+                            attn_metadata.seq_lens,
+                            gate[:n],
+                            output[:n],
+                            self.scale,
+                            attn_metadata.max_query_len,
+                            q_scale=getattr(layer, "_q_scale", None),
+                            k_scale=layer._k_scale,
+                            v_scale=layer._v_scale,
+                        ):
+                            return output
 
             q_in = query
             if (
@@ -288,7 +383,9 @@ def install() -> None:
                 q_in = q_fp8.view_as(q_in)
             self.forward(layer, q_in, key, value, kv_cache, attn_metadata, output)
             gated = sparse_attention.headwise_sigmoid_gate(output.flatten(1), gate)
-            return output.copy_(gated.view_as(output))
+            if gated.data_ptr() != output.data_ptr():
+                output.copy_(gated.view_as(output))
+            return output
             # PPU MODIFICATION: end
 
     _installed = True

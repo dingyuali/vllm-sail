@@ -22,8 +22,9 @@ def _require_sm89_paged_prefill_ops():
 
     op_dense = _custom_ops.step5_dsa_fp8_prefill_op()
     op_paged = _custom_ops.step5_dsa_fp8_prefill_paged_op()
-    if op_dense is None or op_paged is None:
-        pytest.skip("step5_dsa_fp8_prefill / step5_dsa_fp8_prefill_paged not compiled")
+    assert op_dense is not None and op_paged is not None, (
+        "step5_dsa_fp8_prefill / step5_dsa_fp8_prefill_paged must be compiled on SM89"
+    )
     return op_dense, op_paged
 
 
@@ -370,7 +371,7 @@ def test_step5_dsa_fp8_prefill_paged_guards_and_int64_dispatch(monkeypatch):
         (64, 48, 65536, 513, False),
         (64, 640, 65536, 1024, False),
         (128, 640, 65536, 257, True),
-        (128, 640, 65536, 513, False),
+        (128, 640, 65536, 513, True),
         (128, 640, 65537, 513, True),
         (256, 640, 65536, 513, False),
         (384, 640, 131072, 513, True),
@@ -390,7 +391,12 @@ def test_step5_dsa_fp8_prefill_dispatch(
     from vllm_sail.models.step5.ops import fp8_prefill_inputs
     from vllm_sail.models.step5.ops.dsa_native import fp8_prefill_request
 
-    direct_result, wide_result, gather_result = object(), object(), object()
+    direct_result, wide_result, from_paged_result, gather_result = (
+        object(),
+        object(),
+        object(),
+        object(),
+    )
 
     def direct(*args):
         return direct_result
@@ -398,6 +404,11 @@ def test_step5_dsa_fp8_prefill_dispatch(
     if wide_op:
         direct.wide = lambda *args: wide_result
     monkeypatch.setattr(_custom_ops, "step5_dsa_fp8_prefill_paged_op", lambda: direct)
+    monkeypatch.setattr(
+        _custom_ops,
+        "step5_dsa_fp8_prefill_from_paged_op",
+        lambda: lambda *args: from_paged_result,
+    )
     monkeypatch.setattr(
         _custom_ops,
         "step5_dsa_fp8_prefill_op",
@@ -412,10 +423,20 @@ def test_step5_dsa_fp8_prefill_dispatch(
     pages = torch.zeros(1, dtype=torch.int32)
     pos = torch.zeros(rows, dtype=torch.int64)
     out = fp8_prefill_request(q, cache, regions, pages, pos, kv_len, 0.1, q)
+    valid_block = block >= 8 and ((block & (block - 1)) == 0 or block % 64 == 0)
     if paged and block & (block - 1) == 0:
         assert out is direct_result
     elif paged and wide_op:
         assert out is wide_result
+    elif valid_block:
+        assert out is from_paged_result
+        monkeypatch.setattr(
+            _custom_ops, "step5_dsa_fp8_prefill_from_paged_op", lambda: None
+        )
+        assert (
+            fp8_prefill_request(q, cache, regions, pages, pos, kv_len, 0.1, q)
+            is gather_result
+        )
     else:
         assert out is gather_result
 
@@ -492,3 +513,529 @@ def test_wide_fp8_prefill_plans_from_mrv2_upper_bounds(monkeypatch, block):
     torch.testing.assert_close(run(), exact_reference, atol=0, rtol=0)
     assert len(length_reads) == 1
     assert metadata.step5_runtime is planned
+
+
+@pytest.mark.parametrize(
+    ("case_name", "kv_len", "width", "v_bias"),
+    [
+        ("dense_reuse_pos_v", 4096, 512, 48.0),
+        ("sparse_reuse_64k_pos_v", 65536, 513, 48.0),
+        ("extreme_v_fallback", 4096, 512, 300.0),
+    ],
+)
+def test_step5_dsa_fp8_prefill_fp16_overflow_guard_flat_logits(
+    case_name, kv_len, width, v_bias
+):
+    """Exercise kLaneDenomCap guard on Q4 reuse (q_len>=128, width<=513) and fallback."""
+    import torch
+
+    from vllm_sail.models.step5.ops.fp8_prefill_inputs import (
+        prepare_fp8_prefill_inputs,
+    )
+
+    op_dense, op_paged = _require_sm89_paged_prefill_ops()
+    torch.manual_seed(2026 + kv_len + int(v_bias))
+    device = "cuda"
+    # q_len=256 >= 128 and >= SM count ensures try_reuse=true and splits=1
+    # so reuse::prefill (FP16 PV accumulator with kLaneDenomCap guard) executes.
+    q_len, block_size, heads, dim = 256, 64, 16, 192
+    num_pages = kv_len // block_size
+    scale = 1.0 / (dim**0.5)
+    k_scale, v_scale = 0.75, 1.25
+
+    # Near-uniform Q/K logits + same-sign large V would overflow unguarded FP16
+    # PV accumulators; v_bias=48 stays guarded, v_bias=300 verifies FP32 fallback.
+    q = torch.randn((q_len, heads, dim), dtype=torch.bfloat16, device=device) * 0.05
+    k_bf16 = (
+        torch.randn(
+            (num_pages, 1, block_size, dim), dtype=torch.bfloat16, device=device
+        )
+        * 0.05
+    )
+    v_bf16 = (
+        v_bias
+        + torch.randn(
+            (num_pages, 1, block_size, dim), dtype=torch.bfloat16, device=device
+        )
+        * 4.0
+    )
+    cache = (
+        torch.cat([k_bf16, v_bf16], dim=-1)
+        .clamp(-448, 448)
+        .to(torch.float8_e4m3fn)
+        .contiguous()
+    )
+    pages = torch.randperm(num_pages, dtype=torch.int32, device=device).contiguous()
+    positions = torch.full((q_len,), kv_len - 1, dtype=torch.int64, device=device)
+    selected_regions = torch.linspace(0, kv_len // 8 - 1, width, device=device).to(
+        torch.int32
+    )
+    regions = selected_regions.unsqueeze(0).expand(q_len, width).contiguous()
+
+    k, v, slots = prepare_fp8_prefill_inputs(cache, pages, regions, kv_len)
+    out_dense = torch.empty_like(q)
+    out_paged = torch.empty_like(q)
+    set_rec = torch.ops._ppu_C.step5_dsa_fp8_prefill_set_record_fallback
+    get_fb = torch.ops._ppu_C.step5_dsa_fp8_prefill_last_fallback_count
+    set_rec(True)
+    try:
+        op_dense(
+            q,
+            k,
+            v,
+            slots,
+            positions,
+            8,
+            kv_len,
+            scale,
+            1.0,
+            k_scale,
+            v_scale,
+            out_dense,
+        )
+        dense_fb = get_fb()
+        op_paged(
+            q,
+            cache,
+            pages,
+            regions.unsqueeze(1),
+            positions,
+            8,
+            kv_len,
+            scale,
+            1.0,
+            k_scale,
+            v_scale,
+            out_paged,
+        )
+        paged_fb = get_fb()
+    finally:
+        set_rec(False)
+    torch.cuda.synchronize()
+    if v_bias <= 48:
+        assert dense_fb == 0 and paged_fb == 0, (
+            f"{case_name}: expected 0 FP32 fallbacks on guarded FP16 path, "
+            f"got dense_fb={dense_fb}, paged_fb={paged_fb}"
+        )
+    else:
+        assert dense_fb > 0 and paged_fb > 0, (
+            f"{case_name}: expected FP32 overflow fallback (>0), "
+            f"got dense_fb={dense_fb}, paged_fb={paged_fb}"
+        )
+    assert torch.isfinite(out_dense).all(), f"{case_name}: dense non-finite"
+    assert torch.isfinite(out_paged).all(), f"{case_name}: paged non-finite"
+    assert torch.equal(out_paged, out_dense), f"{case_name}: paged != dense"
+
+    # Verify accuracy against FP32 reference on sampled rows across Q4 groups.
+    sample_rows = torch.tensor([0, 1, 3, 64, 127, 128, 254, 255], device=device)
+    kv_f32 = cache[pages.long(), 0].reshape(kv_len, 2 * dim).float()
+    sel_tok = (
+        selected_regions.long().unsqueeze(1) * 8
+        + torch.arange(8, device=device).unsqueeze(0)
+    ).reshape(-1)
+    k_f32 = kv_f32[sel_tok, :dim] * k_scale
+    v_f32 = kv_f32[sel_tok, dim:] * v_scale
+    q_f32 = q[sample_rows].float()
+    logits = torch.einsum("qhd,kd->qhk", q_f32, k_f32) * scale
+    probs = torch.softmax(logits, dim=-1)
+    ref = torch.einsum("qhk,kd->qhd", probs, v_f32)
+    got = out_paged[sample_rows].float()
+    cos = torch.nn.functional.cosine_similarity(
+        got.flatten(), ref.flatten(), dim=0
+    ).item()
+    rel = (got - ref).abs().max().item() / (ref.abs().max().item() + 1e-6)
+    # Unnormalized denominator uses FP32 probabilities while PV MMA quantizes P
+    # to E4M3 (3-bit mantissa, 0.5 ULP = 6.25%), so flat same-sign V can have
+    # up to ~6.25% coherent rounding offset.
+    assert cos > 0.999, f"{case_name}: cos={cos}"
+    assert rel < 0.08, f"{case_name}: max_rel={rel}"
+
+
+@pytest.mark.parametrize(
+    ("name", "q_len", "kv_len", "gqa", "kv_dtype", "use_paged", "inject_nan"),
+    [
+        ("planar_bf16_splits", 8, 4096, 16, "bf16", False, False),
+        ("planar_bf16_gqa8", 16, 4096, 8, "bf16", False, False),
+        ("planar_bf16_reuse", 256, 4096, 16, "bf16", False, False),
+        ("planar_fp8_splits", 8, 4096, 16, "fp8", False, False),
+        ("planar_fp8_reuse", 256, 4096, 16, "fp8", False, False),
+        ("planar_fp8_masked_nan", 256, 4096, 16, "fp8", False, True),
+        ("paged_fp8_splits", 8, 4096, 16, "fp8", True, False),
+        ("paged_fp8_reuse_i64", 256, 4096, 16, "fp8", True, False),
+    ],
+)
+def test_step5_dsa_fp8_prefill_fused_gate_bit_exact(
+    name, q_len, kv_len, gqa, kv_dtype, use_paged, inject_nan
+):
+    """Fused headwise sigmoid gate must be bit-exact with headwise_sigmoid_gate."""
+    import torch
+    from vllm.models.step5.nvidia.ops.attention_gate import headwise_sigmoid_gate
+
+    op_dense, op_paged = _require_sm89_paged_prefill_ops()
+    torch.manual_seed(99 + q_len + gqa)
+    device = "cuda"
+    scale = 1.0 / math.sqrt(192.0)
+    q = torch.randn((q_len, gqa, 192), dtype=torch.bfloat16, device=device)
+    gate_wide = torch.randn((q_len, gqa * 2), dtype=torch.bfloat16, device=device)
+    gate = gate_wide[:, ::2]  # non-contiguous stride
+    pos = (
+        torch.full((q_len,), kv_len - 97, dtype=torch.int64, device=device)
+        if inject_nan
+        else torch.arange(kv_len - q_len, kv_len, dtype=torch.int64, device=device)
+    )
+    max_reg = (kv_len - 128) // 8 if inject_nan else kv_len // 8
+
+    if use_paged:
+        block_size = 64
+        num_pages = kv_len // block_size + 4
+        cache = (
+            torch.randn(
+                (num_pages, 1, block_size, 384), dtype=torch.bfloat16, device=device
+            )
+            .clamp(-448, 448)
+            .to(torch.float8_e4m3fn)
+        )
+        pages = torch.randperm(num_pages, dtype=torch.int32, device=device)[
+            : kv_len // block_size
+        ]
+        rdtype = torch.int64 if "i64" in name else torch.int32
+        regions = torch.randint(
+            0, max_reg, (q_len, 1, 513), dtype=rdtype, device=device
+        )
+        out_ref = torch.empty_like(q)
+        op_paged(
+            q, cache, pages, regions, pos, 8, kv_len, scale, 1.0, 1.1, 0.9, out_ref
+        )
+        ref = headwise_sigmoid_gate(out_ref.flatten(1), gate).view_as(out_ref)
+        out_fused = torch.empty_like(q)
+        op_paged(
+            q,
+            cache,
+            pages,
+            regions,
+            pos,
+            8,
+            kv_len,
+            scale,
+            1.0,
+            1.1,
+            0.9,
+            out_fused,
+            gate,
+        )
+    else:
+        dt = torch.float8_e4m3fn if kv_dtype == "fp8" else torch.bfloat16
+        k = torch.randn((kv_len, 1, 192), dtype=torch.bfloat16, device=device).to(dt)
+        v = torch.randn((kv_len, 1, 192), dtype=torch.bfloat16, device=device).to(dt)
+        if inject_nan:
+            v.view(torch.uint8)[kv_len - 1, 0, 0] = 0x7F
+        regions = torch.randint(
+            0, max_reg, (q_len, 1, 513), dtype=torch.int32, device=device
+        )
+        out_ref = torch.empty_like(q)
+        op_dense(q, k, v, regions, pos, 8, kv_len, scale, 1.0, 1.25, 0.75, out_ref)
+        ref = headwise_sigmoid_gate(out_ref.flatten(1), gate).view_as(out_ref)
+        out_fused = torch.empty_like(q)
+        op_dense(
+            q, k, v, regions, pos, 8, kv_len, scale, 1.0, 1.25, 0.75, out_fused, gate
+        )
+
+    torch.cuda.synchronize()
+    assert torch.equal(out_fused.view(torch.uint16), ref.view(torch.uint16)), (
+        f"{name}: max_abs={(out_fused.float() - ref.float()).abs().max().item()}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "q_len", "kv_len", "block_size", "dtype_name", "use_gate", "edge"),
+    [
+        ("bf16_q600_gate", 600, 8192, 64, "bf16", True, "normal"),
+        ("bf16_bs32_invalid", 128, 8192, 32, "bf16", False, "invalid"),
+        ("bf16_nan_fallback", 64, 4096, 64, "bf16", True, "nan"),
+        ("fp8_q600_gate", 600, 8192, 64, "fp8", True, "normal"),
+        ("fp8_uint8_bs128_i32", 600, 8192, 128, "uint8", True, "i32"),
+        ("bf16_wide_bs192_gate", 600, 8192, 192, "bf16", True, "normal"),
+        ("fp8_nan_fallback", 64, 4096, 64, "fp8", True, "nan"),
+    ],
+)
+def test_step5_dsa_fp8_prefill_from_paged_matches_planar(
+    name, q_len, kv_len, block_size, dtype_name, use_gate, edge
+):
+    """Fused paged-to-planar FP8/BF16 prefill must be bit-exact vs prepare + planar."""
+    import torch
+
+    from vllm_sail import _custom_ops
+    from vllm_sail.models.step5.ops.dsa_native import fp8_prefill_request
+    from vllm_sail.models.step5.ops.fp8_prefill_inputs import (
+        prepare_fp8_prefill_inputs,
+    )
+
+    op_dense, _ = _require_sm89_paged_prefill_ops()
+    op_from_paged = _custom_ops.step5_dsa_fp8_prefill_from_paged_op()
+    if op_from_paged is None:
+        pytest.skip("step5_dsa_fp8_prefill_from_paged op is not compiled")
+
+    torch.manual_seed(2026)
+    device = "cuda"
+    heads = 16
+    dim = 192
+    scale = dim**-0.5
+    num_logical = (kv_len + block_size - 1) // block_size
+    num_phys = num_logical + 8
+
+    q = torch.randn((q_len, heads, dim), dtype=torch.bfloat16, device=device) * 0.5
+    cache_bf16 = (
+        torch.randn(
+            (num_phys, 1, block_size, 2 * dim), dtype=torch.bfloat16, device=device
+        )
+        * 0.5
+    )
+    if dtype_name == "bf16":
+        cache = cache_bf16
+        k_scale, v_scale = 1.0, 1.0
+    elif dtype_name == "fp8":
+        cache = cache_bf16.clamp(-448, 448).to(torch.float8_e4m3fn)
+        k_scale, v_scale = 0.75, 1.25
+    else:
+        cache = cache_bf16.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+        k_scale, v_scale = 0.75, 1.25
+
+    pages = torch.randperm(num_phys, dtype=torch.int32, device=device)[
+        :num_logical
+    ].contiguous()
+    if edge == "invalid" and num_logical > 4:
+        pages[2] = -1
+
+    positions = torch.arange(kv_len - q_len, kv_len, dtype=torch.int64, device=device)
+    rdtype = torch.int32 if edge == "i32" else torch.int64
+    regions = torch.randint(0, kv_len // 8, (q_len, 513), dtype=rdtype, device=device)
+    regions[:, -1] = -1
+
+    if edge == "nan":
+        p0 = int(pages[0].item())
+        if dtype_name == "bf16":
+            cache[p0, 0, 0, 0] = float("nan")
+        else:
+            cache.view(torch.uint8)[p0, 0, 0, 0] = 0x7F
+        regions[0, 0] = 0
+
+    gate = (
+        torch.randn((q_len, heads), dtype=torch.bfloat16, device=device)
+        if use_gate
+        else None
+    )
+    gate_args = (gate,) if gate is not None else ()
+
+    k, v, slots = prepare_fp8_prefill_inputs(cache, pages, regions, kv_len)
+    ref = torch.empty_like(q)
+    op_dense(
+        q,
+        k,
+        v,
+        slots,
+        positions,
+        8,
+        kv_len,
+        scale,
+        1.0,
+        k_scale,
+        v_scale,
+        ref,
+        *gate_args,
+    )
+
+    out_direct = torch.empty_like(q)
+    op_from_paged(
+        q,
+        cache,
+        pages,
+        regions.unsqueeze(1),
+        positions,
+        8,
+        kv_len,
+        scale,
+        1.0,
+        k_scale,
+        v_scale,
+        out_direct,
+        *gate_args,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_direct.view(torch.uint16), ref.view(torch.uint16)), (
+        f"{name}: direct from_paged mismatch"
+    )
+
+    if q_len > 512 or dtype_name == "bf16":
+        out_hl = torch.empty_like(q)
+        fp8_prefill_request(
+            q,
+            cache,
+            regions,
+            pages,
+            positions,
+            kv_len,
+            scale,
+            out_hl,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            gate=gate,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(out_hl.view(torch.uint16), ref.view(torch.uint16)), (
+            f"{name}: fp8_prefill_request mismatch"
+        )
+
+
+@pytest.mark.parametrize(
+    ("name", "q_len", "kv_heads", "dtype_name", "fb_mode"),
+    [
+        ("tail_q1025_fp8", 1025, 1, "fp8", "tail"),
+        ("dup_1pct_bf16", 1024, 1, "bf16", "dup_1pct"),
+        ("dup_25pct_h2_fp8", 512, 2, "fp8", "dup_25pct"),
+        ("nan_all_fp8", 512, 1, "fp8", "nan"),
+        ("fp16_overflow_fp8", 256, 1, "fp8", "fp16_overflow"),
+        ("fp16_overflow_bf16", 256, 1, "bf16", "fp16_overflow"),
+    ],
+)
+def test_step5_dsa_fp8_prefill_compacted_fallback_regimes(
+    name, q_len, kv_heads, dtype_name, fb_mode
+):
+    """Compacted persistent fallback must be bit-exact across tail/dup/multi-head/NaN."""
+    import torch
+
+    from vllm_sail import _custom_ops
+
+    op_dense, _ = _require_sm89_paged_prefill_ops()
+    op_from_paged = _custom_ops.step5_dsa_fp8_prefill_from_paged_op()
+    if op_from_paged is None:
+        pytest.skip("step5_dsa_fp8_prefill_from_paged op is not compiled")
+
+    torch.manual_seed(3031)
+    device = "cuda"
+    kv_len = 8192
+    block_size = 64
+    heads = kv_heads * 16
+    scale = 192.0**-0.5
+    num_logical = kv_len // block_size
+    num_phys = num_logical + 8
+
+    q = torch.randn((q_len, heads, 192), dtype=torch.bfloat16, device=device) * 0.5
+    raw = (
+        torch.randn(
+            (num_phys, kv_heads, block_size, 384), dtype=torch.bfloat16, device=device
+        )
+        * 0.5
+    )
+    if dtype_name == "bf16":
+        cache = raw
+        k_scale, v_scale = 1.0, 1.0
+    else:
+        cache = raw.clamp(-448, 448).to(torch.float8_e4m3fn)
+        k_scale, v_scale = 0.75, 1.25
+
+    pages = torch.randperm(num_phys, dtype=torch.int32, device=device)[
+        :num_logical
+    ].contiguous()
+    positions = torch.full((q_len,), kv_len - 1, dtype=torch.int64, device=device)
+    groups = (q_len + 3) // 4
+    g_base = torch.randint(
+        0, kv_len // 8 - 545, (groups, kv_heads, 1), dtype=torch.int32, device=device
+    )
+    regions = g_base.repeat_interleave(4, dim=0)[:q_len] + torch.arange(
+        513, dtype=torch.int32, device=device
+    ).view(1, 1, 513)
+
+    if fb_mode == "dup_1pct":
+        regions[0, :, 1] = regions[0, :, 0]
+        regions[min(q_len - 1, 400), :, 1] = regions[min(q_len - 1, 400), :, 0]
+    elif fb_mode == "dup_25pct":
+        regions[::16, :, 1] = regions[::16, :, 0]
+    elif fb_mode == "nan":
+        p0 = int(pages[0].item())
+        cache.view(torch.uint8)[p0, 0, 0, 0] = 0x7F
+        regions[0, :, 0] = 0
+    elif fb_mode == "fp16_overflow":
+        # Zero K + high-magnitude V forces uniform attention weights (sum=4104)
+        # so reuse::prefill's unnormalized FP16 PV accumulator exceeds 65,504
+        # and dynamically appends overflowing groups to fallback_list for FP32.
+        raw[:, :, :, :192] = 0.0
+        raw[:, :, :, 192:] = 64.0
+        cache = (
+            raw
+            if dtype_name == "bf16"
+            else raw.clamp(-448, 448).to(torch.float8_e4m3fn)
+        )
+
+    gate = torch.randn((q_len, heads), dtype=torch.bfloat16, device=device)
+    flat = cache[pages].permute(0, 2, 1, 3).reshape(-1, kv_heads, 384)[:kv_len]
+    k_planar = flat[:, :, :192].contiguous()
+    v_planar = flat[:, :, 192:].contiguous()
+
+    # Compare against non-reuse planar reference (q_len sliced to 64-query chunks < 128).
+    ref = torch.empty_like(q)
+    for start in range(0, q_len, 64):
+        end = min(q_len, start + 64)
+        op_dense(
+            q[start:end],
+            k_planar,
+            v_planar,
+            regions[start:end],
+            positions[start:end],
+            8,
+            kv_len,
+            scale,
+            1.0,
+            k_scale,
+            v_scale,
+            ref[start:end],
+            gate[start:end],
+        )
+
+    out_planar = torch.empty_like(q)
+    op_dense(
+        q,
+        k_planar,
+        v_planar,
+        regions,
+        positions,
+        8,
+        kv_len,
+        scale,
+        1.0,
+        k_scale,
+        v_scale,
+        out_planar,
+        gate,
+    )
+    out_from_paged = torch.empty_like(q)
+    op_from_paged(
+        q,
+        cache,
+        pages,
+        regions.to(torch.int64),
+        positions,
+        8,
+        kv_len,
+        scale,
+        1.0,
+        k_scale,
+        v_scale,
+        out_from_paged,
+        gate,
+    )
+    torch.cuda.synchronize()
+    # Both reuse+compacted-fallback paths must match each other bit-exact and match
+    # non-reuse reference within FP8 reduction tolerance (bit-exact on fallback rows).
+    assert torch.equal(
+        out_from_paged.view(torch.uint16), out_planar.view(torch.uint16)
+    ), f"{name}: from_paged vs planar mismatch"
+    if fb_mode in ("nan", "fp16_overflow"):
+        if fb_mode == "fp16_overflow":
+            assert out_from_paged.isfinite().all(), (
+                f"{name}: non-finite output after fallback"
+            )
+        assert torch.equal(out_from_paged.view(torch.uint16), ref.view(torch.uint16)), (
+            f"{name}: {fb_mode} fallback must be bit-exact vs non-reuse ref"
+        )
+    else:
+        torch.testing.assert_close(out_from_paged, ref, atol=2e-2, rtol=2e-2)

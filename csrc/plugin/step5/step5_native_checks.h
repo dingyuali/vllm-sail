@@ -70,8 +70,22 @@ inline void common(const at::Tensor& q, const at::Tensor& cache, const at::Tenso
 }
 inline void prefill(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions,
     const at::Tensor& table, const at::Tensor& owners, const at::Tensor& pos,
-    const at::Tensor& tiles, const at::Tensor& out, int64_t logical_regions, double scale, int64_t query_tile) {
-  common(q, cache, regions, table, pos, out, scale);
+    const at::Tensor& tiles, const at::Tensor& out, int64_t logical_regions, double scale, int64_t query_tile,
+    const std::optional<at::Tensor>& k_scale = std::nullopt,
+    const std::optional<at::Tensor>& v_scale = std::nullopt,
+    const std::optional<at::Tensor>& gate = std::nullopt) {
+  common(q, cache, regions, table, pos, out, scale, /*allow_fp8_cache=*/true);
+  if (cache.scalar_type() != at::kBFloat16) {
+    TORCH_CHECK(k_scale.has_value() && v_scale.has_value() &&
+                k_scale->is_cuda() && k_scale->device() == q.device() &&
+                k_scale->layout() == at::kStrided &&
+                k_scale->scalar_type() == at::kFloat && k_scale->numel() == 1 &&
+                v_scale->is_cuda() && v_scale->device() == q.device() &&
+                v_scale->layout() == at::kStrided &&
+                v_scale->scalar_type() == at::kFloat && v_scale->numel() == 1,
+                "native prefill: FP8 KV cache requires 1-element float32 CUDA k_scale/v_scale");
+    no_alias(out, {*k_scale, *v_scale});
+  }
   tensor(owners, q, at::kLong, 1); tensor(tiles, q, at::kInt, 2);
   TORCH_CHECK(cache.size(1) == 1 && q.stride(1) == 192 && q.stride(0) % 64 == 0 && reinterpret_cast<uintptr_t>(q.data_ptr()) % 128 == 0,
     "native prefill: unsupported group/query");
@@ -80,6 +94,12 @@ inline void prefill(const at::Tensor& q, const at::Tensor& cache, const at::Tens
   TORCH_CHECK(logical_regions > 0 && logical_regions <= INT_MAX / 8 &&
     (query_tile == 0 || query_tile == 1 || query_tile == 2 || query_tile == 4 || query_tile == 8), "native prefill: unsupported capacity/tile");
   no_alias(out, {owners, tiles});
+  if (gate) {
+    tensor(*gate, q, at::kBFloat16, 2);
+    TORCH_CHECK(gate->size(0) == q.size(0) && gate->size(1) == q.size(1),
+                "native prefill: unsupported gate shape");
+    no_alias(out, {*gate});
+  }
 }
 inline void decode(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions,
     const at::Tensor& table, const at::Tensor& pos, const at::Tensor& active, const at::Tensor& out,

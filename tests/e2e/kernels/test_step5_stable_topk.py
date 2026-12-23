@@ -387,3 +387,43 @@ def test_decode_selector_misaligned_scores_falls_back_cleanly():
     actual = select_regions(misaligned_scores, current, _TOPK, sort=False)
     expected = select_regions(misaligned_scores, current, _TOPK, sort=True)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("rows", "regions", "kind"),
+    [
+        (32, 516, "random"),
+        (32, 516, "nan"),
+        (1024, 4096, "ties"),
+        (1024, 8192, "inf"),
+        (1024, 16384, "random"),
+    ],
+)
+def test_prefill_fused_selector_matches_reference(rows, regions, kind):
+    """Single-pass SM89 prefill selector must be bit-exact vs threads=256/1024 reference."""
+    import torch
+
+    from vllm_sail.models.step5.ops.selector_v2 import select_regions
+
+    torch.manual_seed(909 + rows + regions)
+    scores = torch.randn((rows, regions), dtype=torch.float32, device="cuda")
+    if kind == "ties":
+        scores.mul_(4).round_()
+    elif kind == "nan":
+        scores[:, ::37] = float("nan")
+        scores[::3] = float("nan")
+    elif kind == "inf":
+        scores[:, ::53] = float("inf")
+        scores[:, ::71] = float("-inf")
+
+    current = torch.randint(0, regions + 1, (rows,), dtype=torch.int64, device="cuda")
+    current[:6] = torch.tensor(
+        [0, 1, 511, 512, regions - 1, regions], dtype=torch.int64, device="cuda"
+    )
+
+    ref_threads = 256 if rows >= 1000 else 1024
+    expected = select_regions(scores, current, _TOPK, sort=True, threads=ref_threads)
+    actual_sorted = select_regions(scores, current, _TOPK, sort=True)
+    actual_unsorted = select_regions(scores, current, _TOPK, sort=False)
+    torch.testing.assert_close(actual_sorted, expected, atol=0, rtol=0)
+    torch.testing.assert_close(actual_unsorted, expected, atol=0, rtol=0)

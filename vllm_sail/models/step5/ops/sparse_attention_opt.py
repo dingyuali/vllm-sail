@@ -809,7 +809,7 @@ def grouped_paged_logits(
             and weights.stride(0) >= 4
             and weights.stride(0) % 4 == 0
             and weights.data_ptr() % 16 == 0
-            and packed.stride(0) == 8320
+            and packed.stride(0) in (8320, 8192)
             and packed.is_contiguous()
             and packed.data_ptr() % 16 == 0
             and lengths.stride(0) == 1

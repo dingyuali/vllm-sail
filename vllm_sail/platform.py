@@ -157,6 +157,17 @@ class PPUPlatform(NvmlCudaPlatform):
         return None
 
     @classmethod
+    def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
+        from vllm_sail import envs
+
+        if envs.VLLM_SAIL_STEP5_DSA_COMPACT_SUMMARY:
+            return (
+                "vllm_sail.models.step5.compact_summary"
+                ".Step5CompactSummaryKVCacheConfigBuilder"
+            )
+        return super().get_kv_cache_config_builder_cls(vllm_config)
+
+    @classmethod
     def import_kernels(cls) -> None:
         """Load PPU's own compiled kernels, then let upstream try its own.
 
@@ -255,7 +266,9 @@ class PPUPlatform(NvmlCudaPlatform):
             if validate_dynamic_eplb_config(
                 vllm_config, skip_padding=vllm_envs.VLLM_MOE_SKIP_PADDING
             ) and not cls.has_device_capability(89):
-                raise ValueError("Step5 MegaMoE EPLB requires PPU compute capability >= 8.9")
+                raise ValueError(
+                    "Step5 MegaMoE EPLB requires PPU compute capability >= 8.9"
+                )
 
         # Registering PPU custom ops here (rather than at plugin import) keeps
         # the registration after torch and the platform are both initialised.

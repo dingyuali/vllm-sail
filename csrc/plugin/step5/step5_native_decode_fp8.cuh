@@ -531,7 +531,11 @@ __global__ __launch_bounds__(32 * Warps, Warps == 2 ? 5 : 2) void stream_attenti
   const int warp = __builtin_ppu_to_uniform_b32(threadIdx.x / 32);
   const int work = blockIdx.x * Warps + warp;
   const int rows = Layout == RegionLayout::Prepared ? p.rows : 64;
+  if (work >= rows * Splits) return;
   const int row = work % rows, split = work / rows;
+  if constexpr (Splits == 1) {
+    if (!p.active[row] && !p.clear_inactive) return;
+  }
   const int pos = checked_position(p.positions[row]);
   const int live = p.active[row] && pos >= 0 ? min(p.slots, pos / 8 + 1) : 0;
   const int tiles = (live + TG - 1) / TG;
@@ -738,6 +742,31 @@ __global__ __launch_bounds__(32 * Warps, Warps == 2 ? 5 : 2) void stream_attenti
     __syncwarp();
   }
 
+  const float v_scale_eff = v_scale * (1.f / kProbScale);
+#pragma unroll
+  for (int pair = 0; pair < 6; ++pair) {
+    reorder_fp8_output_pair<Halves>(output[2 * pair], output[2 * pair + 1], lane, v_scale_eff);
+  }
+  if constexpr (Splits == 1) {
+#pragma unroll
+    for (int tau = 0; tau < Halves; ++tau) {
+      const int head_index = head + tau * 8;
+      const float norm = head_sum(denom[tau]);
+      const float inv = norm > 0.f ? 1.f / norm : 0.f;
+      const float sigmoid = p.gate_value(row, head_index);
+#pragma unroll
+      for (int d = 0; d < kHeadMmaTiles; ++d) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+          const int dim = d * 16 + 2 * t0 + half * 8, i = 2 * tau + 4 * half;
+          const float a = output[d].x[i] * inv, b = output[d].x[i + 1] * inv;
+          *reinterpret_cast<__ppu_bfloat162*>(p.out + int64_t(row) * p.os + head_index * p.oh +
+                                              dim) = p.output_pair(a, b, sigmoid);
+        }
+      }
+    }
+    return;
+  }
   const int row_split = row * Splits + split;
 #pragma unroll
   for (int part = 0; part < Halves; ++part) {
@@ -747,11 +776,6 @@ __global__ __launch_bounds__(32 * Warps, Warps == 2 ? 5 : 2) void stream_attenti
       stats[row_split * Heads + 8 * part + head] =
           make_float2(norm > 0.f ? maximum[part] : -INFINITY, norm);
     }
-  }
-  const float v_scale_eff = v_scale * (1.f / kProbScale);
-#pragma unroll
-  for (int pair = 0; pair < 6; ++pair) {
-    reorder_fp8_output_pair<Halves>(output[2 * pair], output[2 * pair + 1], lane, v_scale_eff);
   }
 #pragma unroll
   for (int d = 0; d < kHeadMmaTiles; ++d) {
@@ -1045,12 +1069,27 @@ __global__ __launch_bounds__(32 * Warps, Warps == 1 ? 4 : 1) void packed_attenti
 template <RegionLayout Layout>
 inline void launch_stream_fp8(Decode p, const at::TensorOptions& options, hggcStream_t stream,
                               bool preprepared = false, bool fp8_mma = true) {
-  const int splits = fp8_mma ? (p.rows <= 32 ? 12 : 6) : kStreamSplits;
-  const int partial_rows = p.rows * p.heads * splits;
-  auto partial = at::empty({partial_rows, kHeadDim}, options);
-  auto stats = at::empty({partial_rows, 2}, options);
-  p.partial = partial.data_ptr<float>();
-  p.partial_lse = stats.data_ptr<float>();
+  const int splits = !fp8_mma
+                         ? kStreamSplits
+                         : (Layout != RegionLayout::Prepared
+                                ? 6
+                                : (p.rows <= 32    ? 12
+                                   : p.rows <= 64  ? 6
+                                   : p.rows <= 130 ? 3
+                                   : p.rows <= 195 ? 2
+                                   : p.rows <= 390 ? 1
+                                                   : 3));
+  at::Tensor partial, stats;
+  if (splits > 1) {
+    const int partial_rows = p.rows * p.heads * splits;
+    partial = at::empty({partial_rows, kHeadDim}, options);
+    stats = at::empty({partial_rows, 2}, options);
+    p.partial = partial.data_ptr<float>();
+    p.partial_lse = stats.data_ptr<float>();
+  } else {
+    p.partial = nullptr;
+    p.partial_lse = nullptr;
+  }
   p.splits = splits;
   at::Tensor plan;
   if constexpr (Layout == RegionLayout::Prepared) {
@@ -1063,14 +1102,34 @@ inline void launch_stream_fp8(Decode p, const at::TensorOptions& options, hggcSt
     }
   }
   if (fp8_mma) {
-    if (splits == 12) {
-      stream_attention_fp8_tc<Layout, 12, 2><<<p.rows * 12 / 2, 64, 0, stream>>>(p);
-      merge_attention_fragments<12><<<p.rows * (kHeadMmaTiles / kMergeWarps), 32 * kMergeWarps, 0, stream>>>(
-          p);
+    const int grid = (p.rows * splits + 1) / 2;
+    const int merge_grid = p.rows * (kHeadMmaTiles / kMergeWarps);
+    if constexpr (Layout == RegionLayout::Prepared) {
+      switch (splits) {
+        case 1:
+          stream_attention_fp8_tc<Layout, 1, 2><<<grid, 64, 0, stream>>>(p);
+          break;
+        case 2:
+          stream_attention_fp8_tc<Layout, 2, 2><<<grid, 64, 0, stream>>>(p);
+          merge_attention_fragments<2><<<merge_grid, 32 * kMergeWarps, 0, stream>>>(p);
+          break;
+        case 3:
+          stream_attention_fp8_tc<Layout, 3, 2><<<grid, 64, 0, stream>>>(p);
+          merge_attention_fragments<3><<<merge_grid, 32 * kMergeWarps, 0, stream>>>(p);
+          break;
+        case 6:
+          stream_attention_fp8_tc<Layout, 6, 2><<<grid, 64, 0, stream>>>(p);
+          merge_attention_fragments<6><<<merge_grid, 32 * kMergeWarps, 0, stream>>>(p);
+          break;
+        case 12:
+        default:
+          stream_attention_fp8_tc<Layout, 12, 2><<<grid, 64, 0, stream>>>(p);
+          merge_attention_fragments<12><<<merge_grid, 32 * kMergeWarps, 0, stream>>>(p);
+          break;
+      }
     } else {
-      stream_attention_fp8_tc<Layout, 6, 2><<<p.rows * 6 / 2, 64, 0, stream>>>(p);
-      merge_attention_fragments<6><<<p.rows * (kHeadMmaTiles / kMergeWarps), 32 * kMergeWarps, 0, stream>>>(
-          p);
+      stream_attention_fp8_tc<Layout, 6, 2><<<grid, 64, 0, stream>>>(p);
+      merge_attention_fragments<6><<<merge_grid, 32 * kMergeWarps, 0, stream>>>(p);
     }
   } else {
     stream_attention_fp8<Layout><<<p.rows * kStreamSplits / 4, 128, 0, stream>>>(p);

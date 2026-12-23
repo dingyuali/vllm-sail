@@ -377,11 +377,13 @@ void run(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions
   p.v_scale_ptr = (fp8_kv && v_scale) ? v_scale->data_ptr<float>() : nullptr;
   const auto stream = get_current_cuda_stream(q.get_device());
   if (fp8_kv) {
-    if (allow_paired && can_prepare(p, query_len)) {
+    if (allow_paired && (fp8_mma ? can_prepare_fp8(p, query_len) : can_prepare(p, query_len))) {
       launch_stream_fp8<RegionLayout::Prepared>(p, options, stream, preprepared, fp8_mma);
       step5_runtime::check(hggcGetLastError());
       return;
     }
+    TORCH_CHECK(!preprepared,
+                "step5_dsa_native_decode: preprepared regions require Prepared stream path");
     if (allow_paired && rows == 64 && heads == 16 && slots == 513 && p.groups == 1 &&
         p.kv.token_stride == 2 * kHeadDim) {
       if (can_stream_compact(p)) launch_stream_fp8<RegionLayout::Compact>(p, options, stream, false, fp8_mma);
@@ -400,11 +402,13 @@ void run(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions
     step5_runtime::check(hggcGetLastError());
     return;
   }
-  if (allow_paired && can_prepare(p, query_len)) {
+  if (allow_paired && can_prepare_bf16(p, query_len)) {
     launch_stream<RegionLayout::Prepared>(p, options, stream, preprepared);
     step5_runtime::check(hggcGetLastError());
     return;
   }
+  TORCH_CHECK(!preprepared,
+              "step5_dsa_native_decode: preprepared regions require Prepared stream path");
   if (allow_paired && rows == 64 && heads == 16 && slots == 513 && p.groups == 1 &&
       p.kv.token_stride == 2 * kHeadDim) {
     if (can_stream_compact(p)) launch_stream<RegionLayout::Compact>(p, options, stream);

@@ -57,12 +57,32 @@ class Step5Attention:
             )
             # PPU MODIFICATION: begin
             from vllm_sail.patch.performance.step5_joint_prepare import (
+                maybe_prepare_decode_verify,
                 maybe_prepare_prefill,
                 maybe_prepare_swa_fp8_prefill,
             )
 
             joint = (
-                maybe_prepare_prefill(
+                maybe_prepare_decode_verify(
+                    self,
+                    positions,
+                    hidden_states,
+                    qkv,
+                    qkzg,
+                    slot_mapping,
+                    key_cache,
+                    value_cache,
+                    attn_metadata,
+                    speculative,
+                    fuse_prepare=fuse_prepare,
+                )
+                if self.sparse_attn is not None
+                and decode_slots is None
+                and speculative > 0
+                else None
+            )
+            if joint is None and self.sparse_attn is not None:
+                joint = maybe_prepare_prefill(
                     self,
                     positions,
                     hidden_states,
@@ -74,9 +94,6 @@ class Step5Attention:
                     decode_slots,
                     fuse_prepare=fuse_prepare,
                 )
-                if self.sparse_attn is not None
-                else None
-            )
             if joint is not None:
                 (q, k, v), prepared_indexer = joint
             elif (

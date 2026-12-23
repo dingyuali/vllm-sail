@@ -2,32 +2,158 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <hggc_fp16.h>
 #include <hggc_runtime.h>
 #include <cfloat>
 #include <climits>
 #include <cmath>
+#include <optional>
 #include <type_traits>
+#include "step5_fp8_mma.cuh"
 #include "step5_native_device.cuh"
 #include "step5_runtime.h"
 namespace STEP5_NATIVE_PREFILL_NAMESPACE {
 using namespace step5_dsa_native;
+__device__ __forceinline__ uint4 e4m3x8_to_f16x8(uint2 raw) {
+  uint4 out;
+  out.x = e4m3x2_to_f16x2(static_cast<uint16_t>(raw.x & 0xffffu));
+  out.y = e4m3x2_to_f16x2(static_cast<uint16_t>(raw.x >> 16));
+  out.z = e4m3x2_to_f16x2(static_cast<uint16_t>(raw.y & 0xffffu));
+  out.w = e4m3x2_to_f16x2(static_cast<uint16_t>(raw.y >> 16));
+  return out;
+}
+template <bool FP8>
+__device__ __forceinline__ void mma_kv(MmaAccumulator& d, const MmaOperand& a,
+                                       const MmaOperand& b, const MmaAccumulator& c) {
+  if constexpr (FP8) mma_f16(d, a, b, c);
+  else mma_bf16(d, a, b, c);
+}
+__device__ __forceinline__ void prescale_qfrag_to_f16(
+    MmaOperand (&qfrag)[kHeadMmaTiles], float (&q_scale_out)[2]) {
+#pragma unroll
+  for (int tau = 0; tau < 2; ++tau) {
+    float qmax = 0.f;
+#pragma unroll
+    for (int k = 0; k < kHeadMmaTiles; ++k) {
+      const float2 f0 = __bfloat1622float2(
+          *reinterpret_cast<const __ppu_bfloat162*>(&qfrag[k].x[tau]));
+      const float2 f1 = __bfloat1622float2(
+          *reinterpret_cast<const __ppu_bfloat162*>(&qfrag[k].x[tau + 2]));
+      qmax = fmaxf(qmax, fmaxf(fabsf(f0.x), fabsf(f0.y)));
+      qmax = fmaxf(qmax, fmaxf(fabsf(f1.x), fabsf(f1.y)));
+    }
+    qmax = head_max(qmax);
+    float q_inv = 1.f;
+    float q_mul = 1.f;
+    if (qmax > 0.f && isfinite(qmax) && (qmax >= 32768.f || qmax < 1e-3f)) {
+      const int exp_q =
+          static_cast<int>((__float_as_uint(qmax) >> 23) & 0xffu) - 127;
+      int shift = exp_q - 14;
+      if (shift > 112) shift = 112;
+      if (shift < -112) shift = -112;
+      q_inv = __uint_as_float(static_cast<uint32_t>(127 - shift) << 23);
+      q_mul = __uint_as_float(static_cast<uint32_t>(127 + shift) << 23);
+    }
+    q_scale_out[tau] = q_mul;
+#pragma unroll
+    for (int k = 0; k < kHeadMmaTiles; ++k) {
+      const float2 f0 = __bfloat1622float2(
+          *reinterpret_cast<const __ppu_bfloat162*>(&qfrag[k].x[tau]));
+      const float2 f1 = __bfloat1622float2(
+          *reinterpret_cast<const __ppu_bfloat162*>(&qfrag[k].x[tau + 2]));
+      const __half2 h0 = __floats2half2_rn(f0.x * q_inv, f0.y * q_inv);
+      const __half2 h1 = __floats2half2_rn(f1.x * q_inv, f1.y * q_inv);
+      qfrag[k].x[tau] = *reinterpret_cast<const uint32_t*>(&h0);
+      qfrag[k].x[tau + 2] = *reinterpret_cast<const uint32_t*>(&h1);
+    }
+  }
+}
+__device__ __forceinline__ void aiu_copy_group_fp8(
+    uint8_t* dst_shared, const uint8_t* src_tensor, int extent, int start,
+    int rows, int64_t row_bytes, bool value) {
+#if __HGGC_ARCH__ >= 150
+  const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(dst_shared));
+  const uint8_t* src = src_tensor + (value ? kHeadDim : 0);
+  asm volatile(
+      "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b8 "
+      "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n\t"
+      :
+      : "r"(dst), "l"(src), "r"(kCubeWidth), "r"(extent), "r"(kHeadCubes),
+        "r"(kCubeWidth), "r"(rows), "r"(kHeadCubes), "l"(row_bytes), "l"(64ll),
+        "r"(0), "r"(start), "r"(0), "r"(1)
+      : "memory");
+#else
+  (void)dst_shared;
+  (void)src_tensor;
+  (void)extent;
+  (void)start;
+  (void)rows;
+  (void)row_bytes;
+  (void)value;
+#endif
+}
+__device__ __forceinline__ void dequant_fp8_region_to_kvstage(
+    __ppu_bfloat16* dst, const uint8_t* src_smem, int lane) {
+  uint4 raws[3];
+#pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    const int idx = i * 32 + lane;
+    const int cube = idx >> 5;
+    const int rem = idx & 31;
+    const int tok = rem >> 2;
+    const int chk16 = rem & 3;
+    const int fp8_chk16 = chk16 ^ ((tok >> 1) & 3);
+    raws[i] = *reinterpret_cast<const uint4*>(
+        src_smem + (cube * kRegionTokens + tok) * kCubeWidth + fp8_chk16 * 16);
+  }
+#pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    const int idx = i * 32 + lane;
+    const int cube = idx >> 5;
+    const int rem = idx & 31;
+    const int tok = rem >> 2;
+    const int chk16 = rem & 3;
+    const int swz0 = (chk16 << 1) ^ tok;
+    const int swz1 = swz0 ^ 1;
+    __ppu_bfloat16* row_dst = dst + (cube * kRegionTokens + tok) * kCubeWidth;
+    *reinterpret_cast<uint4*>(row_dst + swz0 * 8) = e4m3x8_to_f16x8({raws[i].x, raws[i].y});
+    *reinterpret_cast<uint4*>(row_dst + swz1 * 8) = e4m3x8_to_f16x8({raws[i].z, raws[i].w});
+  }
+}
 constexpr int kHeads = STEP5_PREFILL_HEADS;
 static_assert(kHeads == 8 || kHeads == 16);
 constexpr int kWidth = 513, kGroupRows = 16, kWindowRegions = 8192;
 constexpr int kWords = kWindowRegions / 32;
 constexpr int kValidationBlocks = sizeof(int4) / sizeof(int32_t);
 constexpr int kSplitBoundarySlot = kGroupRows / 8;
+__device__ __forceinline__ float gate_sigmoid(const __ppu_bfloat16* gate,
+                                              int token, int q_head, int64_t gs,
+                                              int64_t gh) {
+  const float x = __bfloat162float(gate[int64_t(token) * gs + q_head * gh]);
+  return __bfloat162float(__float2bfloat16_rn(__fdiv_rn(1.f, 1.f + expf(-x))));
+}
+__device__ __forceinline__ __ppu_bfloat162 pack_output_bf16_pair(
+    float a, float b, bool has_gate, float g) {
+  __ppu_bfloat162 pair = __floats2bfloat162_rn(a, b);
+  if (has_gate) {
+    const float2 f = __bfloat1622float2(pair);
+    pair = __floats2bfloat162_rn(f.x * g, f.y * g);
+  }
+  return pair;
+}
 struct Params {
   PagedKV kv;
   const __ppu_bfloat16* q;
   __ppu_bfloat16* out;
+  const __ppu_bfloat16* gate;
   const int64_t *regions, *pos, *owners;
   const int32_t *starts, *ends;
   uint64_t* slots;
   int32_t *tile_counts, *tiles_valid;
   int rows, groups, width, logical_regions;
-  int64_t region_stride, qs, qh, os, oh;
+  int64_t region_stride, qs, qh, os, oh, gs, gh;
   float scale;
+  const float *k_scale_ptr, *v_scale_ptr;
   __device__ int64_t tile_index(int group, int tile) const { return int64_t(group) * kGroupRows + tile; }
   // Reject invalid partitions before reading Q/KV or writing output.
   template <bool Partition = false>
@@ -74,6 +200,10 @@ struct Params {
     if constexpr (Scaled) return int64_t(tag) << 9;
     return kv.offset(tag);
   }
+  __device__ __forceinline__ const uint8_t* fp8_ptr(int64_t off) const {
+    return reinterpret_cast<const uint8_t*>(kv.data) + off;
+  }
+  __device__ __forceinline__ int64_t fp8_row_bytes() const { return kv.token_stride; }
   template <int BQ, bool Scaled = false> __device__ void copy(__ppu_bfloat16* dst, uint64_t entry, bool value) const {
     const uint32_t lookup = entry >> 32;
     const uint32_t physical_region = BQ == 1 ? lookup : lookup >> 4;
@@ -81,6 +211,15 @@ struct Params {
     const int n = BQ == 1 ? int(uint32_t(entry)) : int(lookup & 15);
     const int start = n == 0 ? 8 : 0;
     aiu_copy_group(dst, src, n + start, start, kRegionTokens, kv.row_bytes());
+  }
+  template <int BQ, bool Scaled = false> __device__ __forceinline__ void copy_fp8_aiu(
+      uint8_t* dst, uint64_t entry, bool value) const {
+    const uint32_t lookup = entry >> 32;
+    const uint32_t physical_region = BQ == 1 ? lookup : lookup >> 4;
+    const int n = BQ == 1 ? int(uint32_t(entry)) : int(lookup & 15);
+    const uint8_t* src = fp8_ptr(offset<Scaled>(physical_region));
+    const int start = n == 0 ? 8 : 0;
+    aiu_copy_group_fp8(dst, src, n + start, start, kRegionTokens, fp8_row_bytes(), value);
   }
 };
 // Kernel definitions must stay in both arch views so HGGC does not emit an
@@ -348,7 +487,7 @@ __global__ void step5_prepare_union_kernel(Params p) {
   }
 }
 
-template <int BQ, int HT, int BS, int PARTS>
+template <int BQ, int HT, int BS, int PARTS, bool FP8 = false>
 __global__ __launch_bounds__((BQ == 1 ? 1 : BQ / 2) * HT * 32 * PARTS)
 void step5_paged_attention_kernel(Params p) {
 #if __HGGC_ARCH__ >= 150
@@ -384,10 +523,22 @@ void step5_paged_attention_kernel(Params p) {
     for (int tau = 0; tau < 2; ++tau) {
       if (row + tau < end_row && (BQ > 1 || tau == 0)) {
         const auto* src = p.q + (row + tau) * p.qs + head * p.qh + k * 16 + 2 * t0;
-        qfrag[k].x[tau] = *reinterpret_cast<const uint32_t*>(src); qfrag[k].x[tau + 2] = *reinterpret_cast<const uint32_t*>(src + 8);
+        qfrag[k].x[tau] = *reinterpret_cast<const uint32_t*>(src);
+        qfrag[k].x[tau + 2] = *reinterpret_cast<const uint32_t*>(src + 8);
       }
     }
   }
+  float q_scale[2] = {1.f, 1.f};
+  if constexpr (FP8) prescale_qfrag_to_f16(qfrag, q_scale);
+  uint8_t* fp8_k = nullptr;
+  uint8_t* fp8_v = nullptr;
+  if constexpr (FP8) {
+    fp8_k = scratch + BS * 192 * 4 * PARTS + part * BS * 192 * 2;
+    fp8_v = fp8_k + BS * 192;
+  }
+  const float base_eff_scale = p.scale * (FP8 && p.k_scale_ptr ? *p.k_scale_ptr : 1.f);
+  const float eff_scale[2] = {base_eff_scale * q_scale[0], base_eff_scale * q_scale[1]};
+  const float v_scale = (FP8 && p.v_scale_ptr) ? *p.v_scale_ptr : 1.f;
   float maximum[2] = {-INFINITY, -INFINITY}, denominator[2] = {0, 0};
   for (int base = 0; base < walk; base += TG) {
     uint64_t entries[TG];
@@ -398,14 +549,30 @@ void step5_paged_attention_kernel(Params p) {
       entries[r] = entry;
     }
     if (warp == 0) {
+      if constexpr (FP8) {
 #pragma unroll
-      for (int r = 0; r < TG; ++r) p.copy<BQ>(&sk[r][0][0][0], entries[r], false);
-      asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+        for (int r = 0; r < TG; ++r) p.copy_fp8_aiu<BQ>(fp8_k + r * (kRegionTokens * kHeadDim), entries[r], false);
+        asm volatile("ppu.cp.async.commit_group;" ::: "memory");
 #pragma unroll
-      for (int r = 0; r < TG; ++r) p.copy<BQ>(&sv[r][0][0][0], entries[r], true);
-      asm volatile("ppu.cp.async.commit_group;" ::: "memory"); asm volatile("ppu.cp.async.wait_group 1;" ::: "memory");
+        for (int r = 0; r < TG; ++r) p.copy_fp8_aiu<BQ>(fp8_v + r * (kRegionTokens * kHeadDim), entries[r], true);
+        asm volatile("ppu.cp.async.commit_group;" ::: "memory"); asm volatile("ppu.cp.async.wait_group 1;" ::: "memory");
+      } else {
+#pragma unroll
+        for (int r = 0; r < TG; ++r) p.copy<BQ>(&sk[r][0][0][0], entries[r], false);
+        asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+#pragma unroll
+        for (int r = 0; r < TG; ++r) p.copy<BQ>(&sv[r][0][0][0], entries[r], true);
+        asm volatile("ppu.cp.async.commit_group;" ::: "memory"); asm volatile("ppu.cp.async.wait_group 1;" ::: "memory");
+      }
     }
     if constexpr (warp_local_stage) __syncwarp(); else __syncthreads();
+    if constexpr (FP8) {
+#pragma unroll
+      for (int r = warp; r < TG; r += warps_per_part) {
+        dequant_fp8_region_to_kvstage(&sk[r][0][0][0], fp8_k + r * (kRegionTokens * kHeadDim), lane);
+      }
+      if constexpr (warp_local_stage) __syncwarp(); else __syncthreads();
+    }
     MmaAccumulator score[NT]; MmaOperand kfrag;
 #pragma unroll
     for (int t = 0; t < NT; ++t) clear_fragment(score[t]);
@@ -413,7 +580,7 @@ void step5_paged_attention_kernel(Params p) {
     for (int k = 0; k < kHeadMmaTiles; ++k) {
       const int chunk = (((k % 4) * 16 + b_col) >> 3) ^ lr;
 #pragma unroll
-      for (int t = 0; t < NT; ++t) { ldm_x4(kfrag, &sk[t * 2 + (lu >> 1)][k / 4][lr][chunk << 3]); mma_bf16(score[t], qfrag[k], kfrag, score[t]); }
+      for (int t = 0; t < NT; ++t) { ldm_x4(kfrag, &sk[t * 2 + (lu >> 1)][k / 4][lr][chunk << 3]); mma_kv<FP8>(score[t], qfrag[k], kfrag, score[t]); }
     }
     float tile_max[2] = {-INFINITY, -INFINITY};
 #pragma unroll
@@ -431,7 +598,7 @@ void step5_paged_attention_kernel(Params p) {
 #pragma unroll
     for (int tau = 0; tau < 2; ++tau) {
       const float tile_peak = head_max(tile_max[tau]), next = fmaxf(maximum[tau], tile_peak);
-      rescale[tau] = next == -INFINITY ? 1.f : __expf((maximum[tau] - next) * p.scale);
+      rescale[tau] = next == -INFINITY ? 1.f : __expf((maximum[tau] - next) * eff_scale[tau]);
       maximum[tau] = next; denominator[tau] *= rescale[tau];
     }
     MmaOperand prob[NT];
@@ -441,8 +608,10 @@ void step5_paged_attention_kernel(Params p) {
       for (int i = 0; i < 8; i += 2) {
         const int tau = (i >> 1) & 1;
         const float offset = maximum[tau] == -INFINITY ? 0.f : maximum[tau];
-        const float a = __expf((score[t].x[i] - offset) * p.scale), b = __expf((score[t].x[i + 1] - offset) * p.scale);
-        *reinterpret_cast<__ppu_bfloat162*>(&prob[t].x[i / 2]) = __floats2bfloat162_rn(a, b); denominator[tau] += a + b;
+        const float a = __expf((score[t].x[i] - offset) * eff_scale[tau]), b = __expf((score[t].x[i + 1] - offset) * eff_scale[tau]);
+        if constexpr (FP8) *reinterpret_cast<__half2*>(&prob[t].x[i / 2]) = __floats2half2_rn(a, b);
+        else *reinterpret_cast<__ppu_bfloat162*>(&prob[t].x[i / 2]) = __floats2bfloat162_rn(a, b);
+        denominator[tau] += a + b;
       }
     }
     if (!__all_sync(0xffffffffu, rescale[0] == 1.f && rescale[1] == 1.f)) {
@@ -454,13 +623,20 @@ void step5_paged_attention_kernel(Params p) {
     }
     if (warp == 0) asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
     if constexpr (warp_local_stage) __syncwarp(); else __syncthreads();
+    if constexpr (FP8) {
+#pragma unroll
+      for (int r = warp; r < TG; r += warps_per_part) {
+        dequant_fp8_region_to_kvstage(&sv[r][0][0][0], fp8_v + r * (kRegionTokens * kHeadDim), lane);
+      }
+      if constexpr (warp_local_stage) __syncwarp(); else __syncthreads();
+    }
     MmaOperand vfrag;
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
 #pragma unroll
       for (int j = 0; j < kHeadMmaTiles; ++j) {
         const int chunk = (((j % 4) * 16 + a_col) >> 3) ^ lr;
-        ldm_x4_trans(vfrag, &sv[t * 2 + (lu & 1)][j / 4][lr][chunk << 3]); mma_bf16(out[j], prob[t], vfrag, out[j]);
+        ldm_x4_trans(vfrag, &sv[t * 2 + (lu & 1)][j / 4][lr][chunk << 3]); mma_kv<FP8>(out[j], prob[t], vfrag, out[j]);
       }
     }
     if constexpr (warp_local_stage) __syncwarp(); else __syncthreads();
@@ -468,7 +644,7 @@ void step5_paged_attention_kernel(Params p) {
   if constexpr (PARTS > 1) {
     constexpr int nh = 8 * HT, width = nh * 192;
     const float denom = head_sum(denominator[0]);
-    const float local = denom > 0 ? maximum[0] * p.scale + __logf(denom) : -INFINITY;
+    const float local = denom > 0 ? maximum[0] * eff_scale[0] + __logf(denom) : -INFINITY;
     float* partial = reinterpret_cast<float*>(scratch); float* stats = partial + (PARTS - 1) * width;
     __syncthreads();
     if (t0 == 0) stats[part * nh + head] = local;
@@ -489,6 +665,8 @@ void step5_paged_attention_kernel(Params p) {
       for (int t = 0; t < PARTS; ++t) m = fmaxf(m, stats[t * nh + head]);
 #pragma unroll
       for (int t = 0; t < PARTS; ++t) { weights[t] = m == -INFINITY ? 0.f : __expf(stats[t * nh + head] - m); sum += weights[t]; }
+      const bool has_gate = p.gate != nullptr;
+      const float g = has_gate ? gate_sigmoid(p.gate, row, head, p.gs, p.gh) : 1.f;
 #pragma unroll
       for (int j = 0; j < kHeadMmaTiles; ++j) {
 #pragma unroll
@@ -500,8 +678,9 @@ void step5_paged_attention_kernel(Params p) {
           for (int t = 1; t < PARTS; ++t) {
             float2 x = *reinterpret_cast<const float2*>(partial + (t - 1) * width + head * 192 + d); a += weights[t] * x.x; b += weights[t] * x.y;
           }
-          const float inv = sum > 0 ? 1.f / sum : 0.f;
-          *reinterpret_cast<__ppu_bfloat162*>(p.out + row * p.os + head * p.oh + d) = __floats2bfloat162_rn(a * inv, b * inv);
+          const float inv = sum > 0 ? v_scale / sum : 0.f;
+          *reinterpret_cast<__ppu_bfloat162*>(p.out + row * p.os + head * p.oh + d) =
+              pack_output_bf16_pair(a * inv, b * inv, has_gate, g);
         }
       }
     }
@@ -510,14 +689,17 @@ void step5_paged_attention_kernel(Params p) {
 #pragma unroll
   for (int tau = 0; tau < 2; ++tau) {
     if (row + tau >= end_row) continue;
-    const float denom = head_sum(denominator[tau]), inv = denom > 0 ? 1.f / denom : 0.f;
+    const float denom = head_sum(denominator[tau]), inv = denom > 0 ? v_scale / denom : 0.f;
+    const bool has_gate = p.gate != nullptr;
+    const float g = has_gate ? gate_sigmoid(p.gate, row + tau, head, p.gs, p.gh) : 1.f;
 #pragma unroll
     for (int j = 0; j < kHeadMmaTiles; ++j) {
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
         const int i = 2 * tau + 4 * half, d = j * 16 + 2 * t0 + 8 * half;
         const float a = out[j].x[i] * inv, b = out[j].x[i + 1] * inv;
-        *reinterpret_cast<__ppu_bfloat162*>(p.out + (row + tau) * p.os + head * p.oh + d) = __floats2bfloat162_rn(a, b);
+        *reinterpret_cast<__ppu_bfloat162*>(p.out + (row + tau) * p.os + head * p.oh + d) =
+            pack_output_bf16_pair(a, b, has_gate, g);
       }
     }
   }
@@ -548,6 +730,34 @@ template <int Heads> __device__ __forceinline__ void stage_shared_region(__ppu_b
     stage_region_cubes<1>(paired_cube<Heads>(dst, region, 2), src + 2 * kCubeWidth, extent, start, row_bytes);
   }
 }
+template <int Heads> __device__ __forceinline__ void dequant_shared_region_fp8(
+    __ppu_bfloat16* dst, const uint8_t* src_smem, int region, int lane) {
+  uint4 raws[3];
+#pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    const int idx = i * 32 + lane;
+    const int cube = idx >> 5;
+    const int rem = idx & 31;
+    const int tok = rem >> 2;
+    const int chk16 = rem & 3;
+    const int fp8_chk16 = chk16 ^ ((tok >> 1) & 3);
+    raws[i] = *reinterpret_cast<const uint4*>(
+        src_smem + (cube * kRegionTokens + tok) * kCubeWidth + fp8_chk16 * 16);
+  }
+#pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    const int idx = i * 32 + lane;
+    const int cube = idx >> 5;
+    const int rem = idx & 31;
+    const int tok = rem >> 2;
+    const int chk16 = rem & 3;
+    const int swz0 = (chk16 << 1) ^ tok;
+    const int swz1 = swz0 ^ 1;
+    __ppu_bfloat16* row_dst = paired_cube<Heads>(dst, region, cube) + tok * kCubeWidth;
+    *reinterpret_cast<uint4*>(row_dst + swz0 * 8) = e4m3x8_to_f16x8({raws[i].x, raws[i].y});
+    *reinterpret_cast<uint4*>(row_dst + swz1 * 8) = e4m3x8_to_f16x8({raws[i].z, raws[i].w});
+  }
+}
 template <bool Transpose> __device__ __forceinline__ void load_paired(MmaOperand& fragment,
     const __ppu_bfloat16* src, int leading_offset, int secondary_offset) {
 #if __HGGC_ARCH__ >= 150
@@ -561,7 +771,8 @@ template <bool Transpose> __device__ __forceinline__ void load_paired(MmaOperand
 #endif
 }
 template <bool Private, int Heads, bool SplitRows = false,
-          bool IssueValueEarly = false, bool Partition = false, bool Scaled = false>
+          bool IssueValueEarly = false, bool Partition = false, bool Scaled = false,
+          bool FP8 = false>
 __device__ __forceinline__ void native_tile(const Params& p, int first, int end_row,
                                             int walk, int row_offset = 0,
                                             int split_start = 0) {
@@ -587,6 +798,17 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
   auto& sk = *reinterpret_cast<KvStage<TG>*>(stage);
   auto& sv =
       *reinterpret_cast<KvStage<TG>*>(stage + (Private ? 0 : BS * 192 * 2));
+  uint8_t* fp8_k = nullptr;
+  uint8_t* fp8_v = nullptr;
+  if constexpr (FP8) {
+    if constexpr (Private) {
+      fp8_k = scratch + 64 * 192 * 4 + warp * BS * 192;
+      fp8_v = fp8_k;
+    } else {
+      fp8_k = scratch + BS * 192 * 4;
+      fp8_v = fp8_k + BS * 192;
+    }
+  }
 
   auto* key_base = reinterpret_cast<__ppu_bfloat16*>(&sk);
   auto* value_base = reinterpret_cast<__ppu_bfloat16*>(&sv);
@@ -639,19 +861,21 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
       for (int tau = 0; tau < Halves; ++tau) {
         const int qhead = head + (Heads == 16 ? tau * 8 : 0);
         const auto* src = p.q + row * p.qs + qhead * p.qh + k * 16 + 2 * t0;
-        *reinterpret_cast<__ppu_bfloat162*>(&qfrag[k].x[tau]) =
-            *reinterpret_cast<const __ppu_bfloat162*>(src);
-        *reinterpret_cast<__ppu_bfloat162*>(&qfrag[k].x[tau + 2]) =
-            *reinterpret_cast<const __ppu_bfloat162*>(src + 8);
+        qfrag[k].x[tau] = *reinterpret_cast<const uint32_t*>(src);
+        qfrag[k].x[tau + 2] = *reinterpret_cast<const uint32_t*>(src + 8);
       }
     }
   }
+  float q_scale[2] = {1.f, 1.f};
+  if constexpr (FP8) prescale_qfrag_to_f16(qfrag, q_scale);
   constexpr float log2e = 1.4426950408889634f;
   constexpr float initial_max = -FLT_MAX;
   float maximum[2] = {initial_max, initial_max}, denominator[2] = {0, 0};
-  const float scale2 = p.scale * log2e;
+  const float base_scale2 = p.scale * (FP8 && p.k_scale_ptr ? *p.k_scale_ptr : 1.f) * log2e;
+  const float scale2[2] = {base_scale2 * q_scale[0], base_scale2 * q_scale[1]};
+  const float v_scale = (FP8 && p.v_scale_ptr) ? *p.v_scale_ptr : 1.f;
   int staged_visible = 0;
-  const __ppu_bfloat16* staged_src = nullptr;
+  int64_t staged_off = 0;
   auto prefetch_key = [&](int next_base, uint32_t cached = 0, uint32_t future = 0) {
 #pragma unroll
     for (int r = 0; r < TG; r += StageWarps) {
@@ -673,10 +897,15 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
       const int64_t offset = p.offset<Scaled>(tag >> 4);
       if constexpr (Partition && Heads == 16) {
         staged_visible = tag & 15;
-        staged_src = p.kv.data + offset;
+        staged_off = offset;
       }
-      stage_shared_region<Heads>(key_base, p.kv.data + offset, slot, 8, 0,
-                                 p.kv.row_bytes());
+      if constexpr (FP8) {
+        aiu_copy_group_fp8(fp8_k + slot * (kRegionTokens * kHeadDim), p.fp8_ptr(offset),
+                           8, 0, kRegionTokens, p.fp8_row_bytes(), false);
+      } else {
+        stage_shared_region<Heads>(key_base, p.kv.data + offset, slot, 8, 0,
+                                   p.kv.row_bytes());
+      }
     }
     asm volatile("ppu.cp.async.commit_group;" ::: "memory");
   };
@@ -757,11 +986,23 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
               __shfl_sync(0xffffffffu, cached_limits[half], base & 31));
       }
       if constexpr (Private) {
+        if constexpr (FP8) {
 #pragma unroll
-        for (int r = 0; r < TG; ++r)
-          p.copy<8, Scaled>(&sk[r][0][0][0], entries[r], false);
-        asm volatile("ppu.cp.async.commit_group;" ::: "memory");
-        asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+          for (int r = 0; r < TG; ++r)
+            p.copy_fp8_aiu<8, Scaled>(fp8_k + r * (kRegionTokens * kHeadDim), entries[r], false);
+          asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+          asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+          __syncwarp();
+#pragma unroll
+          for (int r = 0; r < TG; ++r)
+            dequant_fp8_region_to_kvstage(&sk[r][0][0][0], fp8_k + r * (kRegionTokens * kHeadDim), lane);
+        } else {
+#pragma unroll
+          for (int r = 0; r < TG; ++r)
+            p.copy<8, Scaled>(&sk[r][0][0][0], entries[r], false);
+          asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+          asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+        }
       } else {
         if constexpr (!value_before_key_wait) {
           asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
@@ -773,20 +1014,26 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
 #pragma unroll
         for (int r = 0; r < TG; r += StageWarps) {
           const int slot = warp + r;
-          const __ppu_bfloat16* src;
+          int64_t v_off;
           int visible;
           if constexpr (Partition && Heads == 16) {
-            src = staged_src;
+            v_off = staged_off;
             visible = staged_visible;
           } else {
             const uint32_t tag = __builtin_ppu_to_uniform_b32(
                 __shfl_sync(0xffffffffu, cached_tag, (base & 31) + slot));
-            src = p.kv.data + p.offset<Scaled>(tag >> 4);
+            v_off = p.offset<Scaled>(tag >> 4);
             visible = tag & 15;
           }
           const int start = visible == 0 ? 8 : 0;
-          stage_shared_region<Heads>(value_base, src + kHeadDim, slot,
-                                     visible + start, start, p.kv.row_bytes());
+          if constexpr (FP8) {
+            aiu_copy_group_fp8(fp8_v + slot * (kRegionTokens * kHeadDim),
+                               p.fp8_ptr(v_off), visible + start, start,
+                               kRegionTokens, p.fp8_row_bytes(), true);
+          } else {
+            stage_shared_region<Heads>(value_base, p.kv.data + v_off + kHeadDim, slot,
+                                       visible + start, start, p.kv.row_bytes());
+          }
         }
         asm volatile("ppu.cp.async.commit_group;" ::: "memory");
         if constexpr (value_before_key_wait)
@@ -796,13 +1043,38 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
         __syncwarp();
       else if constexpr (value_before_key_wait)
         sync_stage();
+      if constexpr (FP8 && !Private) {
+#pragma unroll
+        for (int r = 0; r < TG; r += StageWarps) {
+          const int slot = warp + r;
+          dequant_shared_region_fp8<Heads>(key_base, fp8_k + slot * (kRegionTokens * kHeadDim),
+                                           slot, lane);
+        }
+        sync_stage();
+      }
       auto wait_for_value_and_prefetch_key = [&] {
         asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
         if constexpr (Private) {
           __syncwarp();
+          if constexpr (FP8) {
+#pragma unroll
+            for (int r = 0; r < TG; ++r)
+              dequant_fp8_region_to_kvstage(
+                  &sv[r][0][0][0], fp8_v + r * (kRegionTokens * kHeadDim), lane);
+            __syncwarp();
+          }
         } else {
           sync_stage();
           if (base + TG < walk) prefetch_key(base + TG, cached_tag, future_tag);
+          if constexpr (FP8) {
+#pragma unroll
+            for (int r = 0; r < TG; r += StageWarps) {
+              const int slot = warp + r;
+              dequant_shared_region_fp8<Heads>(
+                  value_base, fp8_v + slot * (kRegionTokens * kHeadDim), slot, lane);
+            }
+            sync_stage();
+          }
         }
       };
       constexpr bool reschedule = Partition && !IssueValueEarly;
@@ -836,7 +1108,7 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
           constexpr int operations = kHeadMmaTiles * NT;
           if (op + lookahead < operations)
             load_key(keys[op % lookahead], (op + lookahead) / NT, op % NT);
-          mma_bf16(score[op % NT], qfrag[op / NT], key, score[op % NT]);
+          mma_kv<FP8>(score[op % NT], qfrag[op / NT], key, score[op % NT]);
         }
       } else {
 #pragma unroll
@@ -848,16 +1120,23 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
             for (int i = 0; i < key_batch; ++i) load_key(keys[i], k, t + i);
 #pragma unroll
             for (int i = 0; i < key_batch; ++i)
-              mma_bf16(score[t + i], qfrag[k], keys[i], score[t + i]);
+              mma_kv<FP8>(score[t + i], qfrag[k], keys[i], score[t + i]);
           }
         }
       }
       if constexpr (Private) {
         __syncwarp();
+        if constexpr (FP8) {
 #pragma unroll
-        for (int r = 0; r < TG; ++r)
-          p.copy<8, Scaled>(&sv[r][0][0][0], entries[r], true);
-        asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+          for (int r = 0; r < TG; ++r)
+            p.copy_fp8_aiu<8, Scaled>(fp8_v + r * (kRegionTokens * kHeadDim), entries[r], true);
+          asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+        } else {
+#pragma unroll
+          for (int r = 0; r < TG; ++r)
+            p.copy<8, Scaled>(&sv[r][0][0][0], entries[r], true);
+          asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+        }
       }
       float tile_max[2] = {-INFINITY, -INFINITY};
       if (!Private &&
@@ -898,17 +1177,17 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
           }
         }
       }
-      if (!__all_sync(0xffffffffu, tile_max[0] * scale2 <= maximum[0] &&
-                                       tile_max[1] * scale2 <= maximum[1])) {
+      if (!__all_sync(0xffffffffu, tile_max[0] * scale2[0] <= maximum[0] &&
+                                       tile_max[1] * scale2[1] <= maximum[1])) {
         float rescale[2];
 #pragma unroll
         for (int tau = 0; tau < 2; ++tau) {
           const float tile_peak = head_max(tile_max[tau]);
-          const float bound = ceilf(tile_peak * (scale2 * 0.125f)) * 8.f;
+          const float bound = ceilf(tile_peak * (scale2[tau] * 0.125f)) * 8.f;
           const bool first_nonempty =
               Heads == 8 && maximum[tau] == initial_max && tile_peak != -INFINITY;
           const float next =
-              first_nonempty ? tile_peak * scale2 : fmaxf(maximum[tau], bound);
+              first_nonempty ? tile_peak * scale2[tau] : fmaxf(maximum[tau], bound);
           rescale[tau] = __exp2f(maximum[tau] - next);
           maximum[tau] = next;
           denominator[tau] *= rescale[tau];
@@ -926,10 +1205,13 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
 #pragma unroll
         for (int i = 0; i < 8; i += 2) {
           const int tau = (i >> 1) & 1;
-          const float a = __exp2f(fmaf(score[t].x[i], scale2, -maximum[tau]));
-          const float b = __exp2f(fmaf(score[t].x[i + 1], scale2, -maximum[tau]));
-          *reinterpret_cast<__ppu_bfloat162*>(&prob[t].x[i / 2]) =
-              __floats2bfloat162_rn(a, b);
+          const float a = __exp2f(fmaf(score[t].x[i], scale2[tau], -maximum[tau]));
+          const float b = __exp2f(fmaf(score[t].x[i + 1], scale2[tau], -maximum[tau]));
+          if constexpr (FP8)
+            *reinterpret_cast<__half2*>(&prob[t].x[i / 2]) = __floats2half2_rn(a, b);
+          else
+            *reinterpret_cast<__ppu_bfloat162*>(&prob[t].x[i / 2]) =
+                __floats2bfloat162_rn(a, b);
           // Use unrounded probabilities for the FP32 denominator.
           denominator[tau] += a + b;
         }
@@ -957,7 +1239,7 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
         }
 #pragma unroll
         for (int i = 0; i < batch; ++i)
-          mma_bf16(out[j + i], prob[t], values[i], out[j + i]);
+          mma_kv<FP8>(out[j + i], prob[t], values[i], out[j + i]);
       }
       if constexpr (Private) __syncwarp();
       else if constexpr (Heads == 16 && value_before_key_wait)
@@ -976,7 +1258,9 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
     if (qrow >= end_row) continue;
     const int h = head + (Heads == 16 ? tau * 8 : 0);
     const float denom = head_sum(denominator[tau]);
-    const float inv = denom > 0 ? 1.f / denom : 0.f;
+    const float inv = denom > 0 ? v_scale / denom : 0.f;
+    const bool has_gate = p.gate != nullptr;
+    const float g = has_gate ? gate_sigmoid(p.gate, qrow, h, p.gs, p.gh) : 1.f;
 #pragma unroll
     for (int j = 0; j < kHeadMmaTiles; ++j) {
 #pragma unroll
@@ -987,14 +1271,14 @@ __device__ __forceinline__ void native_tile(const Params& p, int first, int end_
                           : j * 16 + 2 * t0 + 8 * half;
         const float a = out[j].x[i] * inv, b = out[j].x[i + 1] * inv;
         *reinterpret_cast<__ppu_bfloat162*>(p.out + qrow * p.os + h * p.oh + d) =
-            __floats2bfloat162_rn(a, b);
+            pack_output_bf16_pair(a, b, has_gate, g);
       }
     }
   }
 #endif
 }
 
-template <int Heads, bool Partition, bool Scaled>
+template <int Heads, bool Partition, bool Scaled, bool FP8 = false>
 __global__ __launch_bounds__(Heads * 16) void step5_native_attention_kernel(Params p) {
 #if __HGGC_ARCH__ >= 150
   if (!p.valid_tiles<Partition>()) return;
@@ -1039,30 +1323,31 @@ __global__ __launch_bounds__(Heads * 16) void step5_native_attention_kernel(Para
       if constexpr (Heads == 8) {
 #pragma unroll 1
         for (int offset = 0; offset < 8; offset += 4)
-          native_tile<true, 8>(p, first, end_row, count, offset);
+          native_tile<true, 8, false, false, false, false, FP8>(p, first, end_row, count, offset);
       } else {
-        native_tile<true, 16, false, false, false, Scaled>(p, first, end_row, count);
+        native_tile<true, 16, false, false, false, Scaled, FP8>(p, first, end_row, count);
       }
     } else {
       if constexpr (Partition) {
         if (count == p.width && p.live(first) == p.width && !cut_code) {
-          native_tile<false, Heads, false, true, Partition, Scaled>(p, first, end_row,
+          native_tile<false, Heads, false, true, Partition, Scaled, FP8>(p, first, end_row,
                                                                    count);
           continue;
         }
         if (cut_code) {
-          native_tile<false, Heads, true, false, Partition, Scaled>(
+          native_tile<false, Heads, true, false, Partition, Scaled, FP8>(
               p, first, end_row, count, 0, cut_code - 1);
           continue;
         }
       }
-      native_tile<false, Heads, false, false, Partition, Scaled>(p, first, end_row,
+      native_tile<false, Heads, false, false, Partition, Scaled, FP8>(p, first, end_row,
                                                                 count);
     }
   }
 #endif
 }
-template <int BQ, bool Partition = false, bool Scaled = false> void launch(Params p, hggcStream_t stream) {
+template <int BQ, bool Partition = false, bool Scaled = false, bool FP8 = false>
+void launch(Params p, hggcStream_t stream) {
   constexpr int HT = kHeads / 8, BS = BQ == 1 ? 16 : 64, PARTS = BQ == 1 ? 8 : 1;
   constexpr bool group_cta = BQ == 8 && kHeads == 16;
   const int blocks = p.groups * (group_cta ? 1 : kGroupRows / BQ);
@@ -1074,20 +1359,24 @@ template <int BQ, bool Partition = false, bool Scaled = false> void launch(Param
     } else step5_prepare_union_kernel<BQ, group_cta, kWords, Partition, Scaled><<<blocks, kWords, bytes, stream>>>(p);
     step5_runtime::check(hggcGetLastError());
   }
-  constexpr int threads = (BQ == 1 ? 1 : BQ / 2) * HT * 32, bytes = BS * 192 * 4 * PARTS;
+  constexpr int threads = (BQ == 1 ? 1 : BQ / 2) * HT * 32;
+  constexpr int bytes = BS * 192 * 4 * PARTS + (FP8 ? BS * 192 * 2 * PARTS : 0);
   static_assert(PARTS == 1 || ((PARTS - 1) * HT * 8 * 192 + PARTS * HT * 8) * 4 <= bytes);
   if constexpr (BQ == 8) {
-    step5_runtime::check(hggcFuncSetAttribute(step5_native_attention_kernel<kHeads, Partition, Scaled>, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    step5_native_attention_kernel<kHeads, Partition, Scaled><<<blocks, threads, bytes, stream>>>(p);
+    step5_runtime::check(hggcFuncSetAttribute(step5_native_attention_kernel<kHeads, Partition, Scaled, FP8>, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    step5_native_attention_kernel<kHeads, Partition, Scaled, FP8><<<blocks, threads, bytes, stream>>>(p);
   } else {
-    step5_runtime::check(hggcFuncSetAttribute(step5_paged_attention_kernel<BQ, HT, BS, PARTS>, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    step5_paged_attention_kernel<BQ, HT, BS, PARTS><<<blocks, threads * PARTS, bytes, stream>>>(p);
+    step5_runtime::check(hggcFuncSetAttribute(step5_paged_attention_kernel<BQ, HT, BS, PARTS, FP8>, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    step5_paged_attention_kernel<BQ, HT, BS, PARTS, FP8><<<blocks, threads * PARTS, bytes, stream>>>(p);
   }
 }
 void run(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions,
     const at::Tensor& table, const at::Tensor& owners, const at::Tensor& pos,
     const at::Tensor& starts, const at::Tensor& ends, const at::Tensor& out,
-    int64_t logical_regions, double scale, int64_t query_tile) {
+    int64_t logical_regions, double scale, int64_t query_tile,
+    const std::optional<at::Tensor>& k_scale,
+    const std::optional<at::Tensor>& v_scale,
+    const std::optional<at::Tensor>& gate) {
   if (!q.size(0)) return;
   const c10::cuda::CUDAGuard guard(q.device());
   const auto options = q.options().dtype(at::kInt);
@@ -1097,40 +1386,49 @@ void run(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions
   const int validation_blocks = kHeads == 16 && tile == 8 && starts.numel() > 64
                                     ? kValidationBlocks : 1;
   auto tiles_valid = at::empty({validation_blocks}, options);
+  const bool fp8_kv = cache.scalar_type() != at::kBFloat16;
   Params p{};
   p.kv = paged_kv(cache, table); p.q = reinterpret_cast<const __ppu_bfloat16*>(q.data_ptr());
   p.out = reinterpret_cast<__ppu_bfloat16*>(out.data_ptr()); p.pos = pos.data_ptr<int64_t>();
+  p.gate = gate ? reinterpret_cast<const __ppu_bfloat16*>(gate->data_ptr()) : nullptr;
   p.regions = regions.data_ptr<int64_t>(); p.owners = owners.data_ptr<int64_t>();
   p.starts = starts.data_ptr<int32_t>(); p.ends = ends.data_ptr<int32_t>();
   p.slots = reinterpret_cast<uint64_t*>(slots.data_ptr<int64_t>());
   p.tile_counts = tile_counts.data_ptr<int32_t>(); p.tiles_valid = tiles_valid.data_ptr<int32_t>();
   p.rows = q.size(0); p.groups = starts.numel();
   p.width = regions.size(1); p.logical_regions = logical_regions; p.region_stride = regions.stride(0); p.scale = scale;
+  p.k_scale_ptr = fp8_kv ? k_scale->data_ptr<float>() : nullptr;
+  p.v_scale_ptr = fp8_kv ? v_scale->data_ptr<float>() : nullptr;
   p.qs = q.stride(0); p.qh = q.stride(1); p.os = out.stride(0); p.oh = out.stride(1);
+  p.gs = gate ? gate->stride(0) : 0; p.gh = gate ? gate->stride(1) : 0;
   const auto stream = get_current_cuda_stream(q.get_device());
   step5_validate_tiles_kernel<kHeads><<<validation_blocks, 256, 0, stream>>>(p);
   step5_runtime::check(hggcGetLastError());
-  switch (tile) {
-    case 1: launch<1>(p, stream); break;
-    case 2: launch<2>(p, stream); break;
-    case 4: launch<4>(p, stream); break;
-    case 8:
-      if constexpr (kHeads == 16) {
-        if (p.groups > 64) {
-          // A 28-bit tag in 512-element units avoids repeated page-stride
-          // multiplies in the main loop. Wider or unaligned views use page IDs.
-          const int64_t last = (cache.size(0) - 1) * cache.stride(0) +
-                               (cache.size(2) - kRegionTokens) * cache.stride(2);
-          if ((cache.stride(0) & 511) == 0 && last < (int64_t(1) << 37))
-            launch<8, true, true>(p, stream);
-          else
-            launch<8, true>(p, stream);
-          break;
+  auto dispatch = [&]<bool FP8>() {
+    switch (tile) {
+      case 1: launch<1, false, false, FP8>(p, stream); break;
+      case 2: launch<2, false, false, FP8>(p, stream); break;
+      case 4: launch<4, false, false, FP8>(p, stream); break;
+      case 8:
+        if constexpr (kHeads == 16) {
+          if (p.groups > 64) {
+            // A 28-bit tag in 512-element units avoids repeated page-stride
+            // multiplies in the main loop. Wider or unaligned views use page IDs.
+            const int64_t last = (cache.size(0) - 1) * cache.stride(0) +
+                                 (cache.size(2) - kRegionTokens) * cache.stride(2);
+            if ((cache.stride(0) & 511) == 0 && last < (int64_t(1) << 37))
+              launch<8, true, true, FP8>(p, stream);
+            else
+              launch<8, true, false, FP8>(p, stream);
+            break;
+          }
         }
-      }
-      launch<8>(p, stream);
-      break;
-  }
+        launch<8, false, false, FP8>(p, stream);
+        break;
+    }
+  };
+  if (fp8_kv) dispatch.template operator()<true>();
+  else dispatch.template operator()<false>();
   step5_runtime::check(hggcGetLastError());
 }
 }  // namespace STEP5_NATIVE_PREFILL_NAMESPACE

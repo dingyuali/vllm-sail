@@ -114,6 +114,120 @@ __global__ void pack_pages_h4(const uint8_t *__restrict__ kv,
   }
 }
 
+__device__ __forceinline__ void divmod_rpb(int reg, int rpb, int &blk,
+                                           int &sub) {
+  if ((rpb & (rpb - 1)) == 0) {
+    int const shift = __ffs(rpb) - 1;
+    blk = reg >> shift;
+    sub = reg & (rpb - 1);
+  } else if (rpb == 24) {
+    int const q8 = reg >> 3;
+    blk = static_cast<int>(
+        (static_cast<uint64_t>(static_cast<uint32_t>(q8)) * 0xAAAAAAABull) >>
+        33);
+    sub = reg - blk * 24;
+  } else {
+    blk = reg / rpb;
+    sub = reg - blk * rpb;
+  }
+}
+
+// Single-pass fused summary packer: reads paged summary_cache.mean via
+// block_table directly into the MMA packed_index layout consumed by
+// prefill_h4_kernel, eliminating Triton _pack_summary_pages and pack_pages_h4.
+__global__ void pack_summary_pages_h4_kernel(
+    const uint8_t *__restrict__ mean, const int32_t *__restrict__ table,
+    uint4 *__restrict__ dst, int tiles_per_req, int regions,
+    int cache_blocks, int regions_per_block, int64_t mean_block_stride,
+    int table_cols, int64_t table_stride) {
+  __shared__ __align__(128) uint16_t sm[4][16][136];
+  int const warp = threadIdx.x >> 5;
+  int const lane = threadIdx.x & 31;
+  int const tile_in_req = static_cast<int>(blockIdx.x) * 4 + warp;
+  if (tile_in_req >= tiles_per_req)
+    return;
+  int const req = static_cast<int>(blockIdx.y);
+  int const tile = req * tiles_per_req + tile_in_req;
+  int const base_reg = tile_in_req * 16;
+  const int32_t *req_tbl = table + static_cast<int64_t>(req) * table_stride;
+
+  int const col4 = lane & 15;
+  int const lane_hi = lane >> 4;
+  if (regions_per_block >= 15 || regions_per_block == 8 ||
+      regions_per_block == 12) {
+    // A 16-region tile spans at most 2 physical blocks for rpb >= 15, 8, or 12
+    // (rpb in {9, 10, 11, 13, 14} can span 3 blocks and uses the general path).
+    int blk0, sub0;
+    divmod_rpb(base_reg, regions_per_block, blk0, sub0);
+    int const phys0 =
+        (blk0 < table_cols) ? __ldg(req_tbl + blk0) : -1;
+    int const phys1 =
+        (sub0 + 16 > regions_per_block && blk0 + 1 < table_cols)
+            ? __ldg(req_tbl + blk0 + 1)
+            : -1;
+    bool const valid0 =
+        static_cast<unsigned>(phys0) < static_cast<unsigned>(cache_blocks);
+    bool const valid1 =
+        static_cast<unsigned>(phys1) < static_cast<unsigned>(cache_blocks);
+    const uint8_t *base0 =
+        valid0 ? (mean + static_cast<int64_t>(phys0) * mean_block_stride)
+               : nullptr;
+    const uint8_t *base1 =
+        valid1 ? (mean + static_cast<int64_t>(phys1) * mean_block_stride)
+               : nullptr;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      int const s_row = i * 2 + lane_hi;
+      int const d_row = ((s_row & 2) << 2) | ((s_row >> 1) & 6) | (s_row & 1);
+      uint4 val = make_uint4(0u, 0u, 0u, 0u);
+      if (base_reg + s_row < regions) {
+        int const off = sub0 + s_row;
+        const uint8_t *bptr = (off < regions_per_block) ? base0 : base1;
+        int const sub = (off < regions_per_block) ? off : (off - regions_per_block);
+        if (bptr != nullptr) {
+          val = __ldg(reinterpret_cast<const uint4 *>(
+                          bptr + static_cast<int64_t>(sub) * 256) +
+                      col4);
+        }
+      }
+      reinterpret_cast<uint4 *>(sm[warp][d_row])[col4] = val;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      int const s_row = i * 2 + lane_hi;
+      int const d_row = ((s_row & 2) << 2) | ((s_row >> 1) & 6) | (s_row & 1);
+      int const reg = base_reg + s_row;
+      uint4 val = make_uint4(0u, 0u, 0u, 0u);
+      if (reg < regions) {
+        int blk, sub;
+        divmod_rpb(reg, regions_per_block, blk, sub);
+        if (blk < table_cols) {
+          int const phys = __ldg(req_tbl + blk);
+          if (static_cast<unsigned>(phys) < static_cast<unsigned>(cache_blocks)) {
+            const uint4 *src4 = reinterpret_cast<const uint4 *>(
+                mean + static_cast<int64_t>(phys) * mean_block_stride +
+                static_cast<int64_t>(sub) * 256);
+            val = __ldg(src4 + col4);
+          }
+        }
+      }
+      reinterpret_cast<uint4 *>(sm[warp][d_row])[col4] = val;
+    }
+  }
+  __syncwarp();
+  int const lu = lane >> 3;
+  int const r = lane & 7;
+  uint16_t *row_ptr = sm[warp][(lu >> 1) * 8 + r];
+#pragma unroll
+  for (int k = 0; k < 8; k++) {
+    MmaOperand4 a;
+    ldm_x4_u16(a, row_ptr + k * 16 + (lu & 1) * 8);
+    dst[packed_index(tile, k, lane)] =
+        make_uint4(a.x[0], a.x[1], a.x[2], a.x[3]);
+  }
+}
+
 template <int kWarps, int kRegions, int kQueryRows, int kStripes, bool use_aiu,
           int kWorkers, bool kBucketed>
 __global__ __launch_bounds__(kWarps * 32, 4) void prefill_h4_kernel(
@@ -307,9 +421,11 @@ void launch_step5_dsa_prefill_score_native(
                   weights.scalar_type() == torch::kFloat32 &&
                   weights.stride(2) == 1,
               "weights must be float32 (rows, 1, >=4)");
-  TORCH_CHECK(pages.scalar_type() == torch::kUInt8 && pages.stride(0) == 8320 &&
+  bool const prepacked_h4 = (pages.stride(0) == 8192);
+  TORCH_CHECK(pages.scalar_type() == torch::kUInt8 &&
+                  (pages.stride(0) == 8320 || prepacked_h4) &&
                   pages.is_contiguous(),
-              "pages must be contiguous uint8 with stride(0) == 8320");
+              "pages must be contiguous uint8 with stride(0) == 8320 or 8192");
   TORCH_CHECK(lengths.dim() == 1 && lengths.scalar_type() == torch::kInt32 &&
                   lengths.stride(0) == 1,
               "lengths must be contiguous int32 1D");
@@ -361,23 +477,32 @@ void launch_step5_dsa_prefill_score_native(
                 "prefill score buckets must cover rows, spans and output");
   }
 
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(pages.data_ptr()) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(query.data_ptr()) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(weights.data_ptr()) & 15) == 0,
+              "pages, query and weights must be 16-byte aligned");
   c10::cuda::CUDAGuard guard(query.device());
   auto const *prop = get_device_prop();
   TORCH_CHECK(prop->major > 8 || (prop->major == 8 && prop->minor >= 9),
               "step5_dsa_prefill_score_native requires sm89+");
 
   auto stream = get_current_cuda_stream(query.get_device());
-  torch::Tensor packed_buf =
-      torch::empty({page_count, 8192}, pages.options().dtype(torch::kUInt8));
-
-  int const total_tiles = static_cast<int>(page_count * 2);
-  prefill_score_native_detail::pack_pages_h4<<<(total_tiles + 3) / 4, 128, 0,
-                                               stream>>>(
-      pages.data_ptr<uint8_t>(),
-      reinterpret_cast<uint4 *>(packed_buf.data_ptr<uint8_t>()), total_tiles);
+  torch::Tensor packed_buf;
+  const uint8_t *kv_ptr = nullptr;
+  if (prepacked_h4) {
+    kv_ptr = pages.data_ptr<uint8_t>();
+  } else {
+    packed_buf =
+        torch::empty({page_count, 8192}, pages.options().dtype(torch::kUInt8));
+    int const total_tiles = static_cast<int>(page_count * 2);
+    prefill_score_native_detail::pack_pages_h4<<<(total_tiles + 3) / 4, 128, 0,
+                                                 stream>>>(
+        pages.data_ptr<uint8_t>(),
+        reinterpret_cast<uint4 *>(packed_buf.data_ptr<uint8_t>()), total_tiles);
+    kv_ptr = packed_buf.data_ptr<uint8_t>();
+  }
 
   const uint8_t *q_ptr = reinterpret_cast<const uint8_t *>(query.data_ptr());
-  const uint8_t *kv_ptr = packed_buf.data_ptr<uint8_t>();
   const float *w_ptr = weights.data_ptr<float>();
   const int *lens_ptr = lengths.data_ptr<int>();
   const int *spans_ptr = spans.data_ptr<int>();
@@ -458,6 +583,58 @@ void step5_dsa_prefill_score_bucketed(
   launch_step5_dsa_prefill_score_native<true>(
       query, pages, weights, lengths, spans, output, regions, pages_per_req,
       next_n, buckets);
+}
+
+void step5_dsa_pack_summary_pages_h4(torch::Tensor const &mean,
+                                     torch::Tensor const &block_table,
+                                     torch::Tensor &output, int64_t regions,
+                                     int64_t pages_per_req) {
+  step5_dsa::check_devices(mean, {block_table, output});
+  step5_dsa::check_output(output, {mean, block_table});
+  TORCH_CHECK(mean.dim() == 3 && mean.scalar_type() == torch::kUInt8 &&
+                  mean.size(1) > 0 && mean.size(2) == 256 &&
+                  mean.stride(0) >= 0 && mean.stride(1) == 256 &&
+                  mean.stride(2) == 1 && (mean.stride(0) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(mean.data_ptr()) & 15) == 0,
+              "mean must be 16B-aligned [blocks, rpb, 256] uint8");
+  TORCH_CHECK(block_table.dim() == 2 &&
+                  block_table.scalar_type() == torch::kInt32 &&
+                  block_table.stride(0) >= 0 && block_table.stride(1) == 1,
+              "block_table must be int32 [batch, cols] with unit last stride");
+  int64_t const batch = block_table.size(0);
+  int64_t const page_count = batch * pages_per_req;
+  TORCH_CHECK(output.dim() == 2 && output.scalar_type() == torch::kUInt8 &&
+                  output.is_contiguous() && output.size(0) == page_count &&
+                  output.size(1) == 8192 &&
+                  (reinterpret_cast<uintptr_t>(output.data_ptr()) & 15) == 0,
+              "output must be 16B-aligned contiguous [batch * pages, 8192] uint8");
+  TORCH_CHECK(regions >= 0 && pages_per_req >= 0,
+              "regions and pages_per_req must be non-negative");
+  if (page_count == 0)
+    return;
+  step5_dsa::check_int32({batch, regions, pages_per_req, page_count * 2,
+                          pages_per_req * 32, mean.size(0), mean.size(1),
+                          block_table.size(1)});
+
+  c10::cuda::CUDAGuard guard(mean.device());
+  auto const *prop = get_device_prop();
+  TORCH_CHECK(prop->major > 8 || (prop->major == 8 && prop->minor >= 9),
+              "step5_dsa_pack_summary_pages_h4 requires sm89+");
+  TORCH_CHECK(batch <= prop->maxGridSize[1],
+              "step5_dsa_pack_summary_pages_h4 batch exceeds maxGridSize[1]");
+  auto stream = get_current_cuda_stream(mean.device().index());
+  int const tiles_per_req = static_cast<int>(pages_per_req * 2);
+  dim3 const grid(static_cast<unsigned>((tiles_per_req + 3) / 4),
+                  static_cast<unsigned>(batch));
+  prefill_score_native_detail::pack_summary_pages_h4_kernel
+      <<<grid, 128, 0, stream>>>(
+          mean.data_ptr<uint8_t>(), block_table.data_ptr<int32_t>(),
+          reinterpret_cast<uint4 *>(output.data_ptr<uint8_t>()),
+          tiles_per_req, static_cast<int>(regions),
+          static_cast<int>(mean.size(0)), static_cast<int>(mean.size(1)),
+          mean.stride(0), static_cast<int>(block_table.size(1)),
+          block_table.stride(0));
+  step5_runtime::check(hggcGetLastError());
 }
 
 }  // namespace step5_dsa_decode_fused

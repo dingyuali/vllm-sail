@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <string>
 
 #include "step5_fp8_mma.cuh"
 #include "step5_native_device.cuh"
@@ -40,7 +41,8 @@ using step5_dsa_native::reorder_fp8_output_pair;
 constexpr int kNT = 4;            // 64 tokens per page / 16 = 4 MMA N-tiles
 constexpr int kHeadDimPad = 196;  // +4 floats eliminates 4-way SMEM bank conflicts
 
-__device__ __forceinline__ void copy_page64(
+template <int PageTokens>
+__device__ __forceinline__ void copy_page_tile(
     __ppu_bfloat16* shared, const __ppu_bfloat16* global, int64_t row_bytes) {
 #if __HGGC_ARCH__ >= 150
   const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(shared));
@@ -48,10 +50,16 @@ __device__ __forceinline__ void copy_page64(
       "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.cs.padz.swzl.b16 "
       "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n\t"
       :
-      : "r"(addr), "l"(global), "r"(64), "r"(64), "r"(3), "r"(64), "r"(64),
-        "r"(3), "l"(row_bytes), "l"(128ll), "r"(0), "r"(0), "r"(0), "r"(0)
+      : "r"(addr), "l"(global), "r"(64), "r"(PageTokens), "r"(3), "r"(64),
+        "r"(PageTokens), "r"(3), "l"(row_bytes), "l"(128ll), "r"(0), "r"(0),
+        "r"(0), "r"(0)
       : "memory");
 #endif
+}
+
+__device__ __forceinline__ void copy_page64(
+    __ppu_bfloat16* shared, const __ppu_bfloat16* global, int64_t row_bytes) {
+  copy_page_tile<64>(shared, global, row_bytes);
 }
 
 template <int Pack>
@@ -83,6 +91,7 @@ struct Args {
   int query_len;
   int table_width;
   int num_pages;
+  int sub_pages_per_block;
   const float* k_scale_ptr;
   const float* v_scale_ptr;
 };
@@ -92,6 +101,57 @@ __device__ __forceinline__ int load_phys_page(
   if (pg < 0 || pg >= table_width) return 0;
   const int phys = tbl[pg];
   return (unsigned(phys) < unsigned(num_pages)) ? phys : 0;
+}
+
+__device__ __forceinline__ void resolve_page64(
+    const int32_t* tbl, int pg, int table_width, int num_pages, int sub_pages,
+    int& phys, int& tok_off) {
+  int blk;
+  int sub;
+  if (sub_pages == 1) {
+    blk = pg;
+    sub = 0;
+  } else if (sub_pages == 3) {
+    if (pg >= 0) {
+      const uint32_t u = static_cast<uint32_t>(pg);
+      blk = static_cast<int>((static_cast<uint64_t>(u) * 0xAAAAAAABull) >> 33);
+      sub = pg - blk * 3;
+    } else {
+      blk = -1;
+      sub = 0;
+    }
+  } else if ((sub_pages & (sub_pages - 1)) == 0) {
+    const int shift = __ffs(sub_pages) - 1;
+    blk = (pg >= 0) ? (pg >> shift) : -1;
+    sub = (pg >= 0) ? (pg & (sub_pages - 1)) : 0;
+  } else {
+    blk = (pg >= 0) ? (pg / sub_pages) : -1;
+    sub = (pg >= 0) ? (pg % sub_pages) : 0;
+  }
+  phys = load_phys_page(tbl, blk, table_width, num_pages);
+  tok_off = sub << 6;
+}
+
+__device__ __forceinline__ bool is_valid_page64(
+    const int32_t* tbl, int pg, int table_width, int num_pages, int sub_pages) {
+  int blk;
+  if (sub_pages == 1) {
+    blk = pg;
+  } else if (sub_pages == 3) {
+    blk = (pg >= 0)
+              ? static_cast<int>(
+                    (static_cast<uint64_t>(static_cast<uint32_t>(pg)) *
+                     0xAAAAAAABull) >>
+                    33)
+              : -1;
+  } else if ((sub_pages & (sub_pages - 1)) == 0) {
+    const int shift = __ffs(sub_pages) - 1;
+    blk = (pg >= 0) ? (pg >> shift) : -1;
+  } else {
+    blk = (pg >= 0) ? (pg / sub_pages) : -1;
+  }
+  if (blk < 0 || blk >= table_width) return false;
+  return unsigned(tbl[blk]) < unsigned(num_pages);
 }
 
 // Single-split (Split == 1) double-buffered AIU pipeline with direct register
@@ -125,15 +185,21 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_kernel(Args p) {
   const int32_t* tbl = p.table + int64_t(request) * p.table_stride;
 
   if (p_start <= p_end && warp == 0) {
-    const int phys0 = load_phys_page(tbl, p_start, p.table_width, p.num_pages);
-    copy_page64(&sk[0][0][0][0], p.k + int64_t(phys0) * p.kp, p.kt * 2);
+    int phys0, tok0;
+    resolve_page64(tbl, p_start, p.table_width, p.num_pages,
+                   p.sub_pages_per_block, phys0, tok0);
+    copy_page64(&sk[0][0][0][0],
+                p.k + int64_t(phys0) * p.kp + int64_t(tok0) * p.kt, p.kt * 2);
     asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
-    copy_page64(&sv[0][0][0][0], p.v + int64_t(phys0) * p.vp, p.vt * 2);
+    copy_page64(&sv[0][0][0][0],
+                p.v + int64_t(phys0) * p.vp + int64_t(tok0) * p.vt, p.vt * 2);
     asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     if (p_start + 1 <= p_end) {
-      const int phys1 =
-          load_phys_page(tbl, p_start + 1, p.table_width, p.num_pages);
-      copy_page64(&sk[1][0][0][0], p.k + int64_t(phys1) * p.kp, p.kt * 2);
+      int phys1, tok1;
+      resolve_page64(tbl, p_start + 1, p.table_width, p.num_pages,
+                     p.sub_pages_per_block, phys1, tok1);
+      copy_page64(&sk[1][0][0][0],
+                  p.k + int64_t(phys1) * p.kp + int64_t(tok1) * p.kt, p.kt * 2);
       asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     }
   }
@@ -193,15 +259,20 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_kernel(Args p) {
     }
 
     if (warp == 0 && has_next) {
-      const int phys_n =
-          load_phys_page(tbl, pg + 1, p.table_width, p.num_pages);
-      copy_page64(&sv[nxt][0][0][0], p.v + int64_t(phys_n) * p.vp, p.vt * 2);
+      int phys_n, tok_n;
+      resolve_page64(tbl, pg + 1, p.table_width, p.num_pages,
+                     p.sub_pages_per_block, phys_n, tok_n);
+      copy_page64(&sv[nxt][0][0][0],
+                  p.v + int64_t(phys_n) * p.vp + int64_t(tok_n) * p.vt,
+                  p.vt * 2);
       asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     }
 
     const int begin = pg << 6;
+    const bool valid_page = is_valid_page64(
+        tbl, pg, p.table_width, p.num_pages, p.sub_pages_per_block);
     float peak[2] = {-INFINITY, -INFINITY};
-    if (begin >= lo && begin + 63 <= pos) {
+    if (valid_page && begin >= lo && begin + 63 <= pos) {
 #pragma unroll
       for (int t = 0; t < kNT; ++t) {
 #pragma unroll
@@ -217,27 +288,36 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_kernel(Args p) {
         for (int i = 0; i < 8; ++i) {
           const int col = begin + (2 * t + (i >> 2)) * 8 + 2 * t0 + (i & 1);
           const int tau = (i >> 1) & 1;
-          const float x = (col >= lo && col <= pos) ? scores[t].x[i] : -INFINITY;
+          const float x = (valid_page && col >= lo && col <= pos)
+                              ? scores[t].x[i]
+                              : -INFINITY;
           scores[t].x[i] = x;
           peak[tau] = fmaxf(peak[tau], x);
         }
       }
     }
 
-    float rescale[2];
+    if (step == 0) {
 #pragma unroll
-    for (int tau = 0; tau < 2; ++tau) {
-      const float tile_peak = head_max(peak[tau]) * scale2;
-      const float next = fmaxf(maximum[tau], tile_peak);
-      rescale[tau] = (next > -INFINITY) ? __exp2f(maximum[tau] - next) : 1.f;
-      denom[tau] *= rescale[tau];
-      maximum[tau] = next;
-    }
+      for (int tau = 0; tau < 2; ++tau) {
+        maximum[tau] = head_max(peak[tau]) * scale2;
+      }
+    } else {
+      float rescale[2];
 #pragma unroll
-    for (int d = 0; d < kHeadMmaTiles; ++d) {
+      for (int tau = 0; tau < 2; ++tau) {
+        const float tile_peak = head_max(peak[tau]) * scale2;
+        const float next = fmaxf(maximum[tau], tile_peak);
+        rescale[tau] = (next > -INFINITY) ? __exp2f(maximum[tau] - next) : 1.f;
+        denom[tau] *= rescale[tau];
+        maximum[tau] = next;
+      }
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        output[d].x[i] *= rescale[(i >> 1) & 1];
+      for (int d = 0; d < kHeadMmaTiles; ++d) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          output[d].x[i] *= rescale[(i >> 1) & 1];
+        }
       }
     }
 
@@ -272,21 +352,26 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_kernel(Args p) {
     }
 
     if (warp == 0 && (pg + 2 <= p_end)) {
-      const int phys_n2 =
-          load_phys_page(tbl, pg + 2, p.table_width, p.num_pages);
-      copy_page64(&sk[cur][0][0][0], p.k + int64_t(phys_n2) * p.kp, p.kt * 2);
+      int phys_n2, tok_n2;
+      resolve_page64(tbl, pg + 2, p.table_width, p.num_pages,
+                     p.sub_pages_per_block, phys_n2, tok_n2);
+      copy_page64(&sk[cur][0][0][0],
+                  p.k + int64_t(phys_n2) * p.kp + int64_t(tok_n2) * p.kt,
+                  p.kt * 2);
       asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
     }
 
+    if (valid_page) {
 #pragma unroll
-    for (int t = 0; t < kNT; ++t) {
+      for (int t = 0; t < kNT; ++t) {
 #pragma unroll
-      for (int d = 0; d < kHeadMmaTiles; ++d) {
-        MmaOperand value;
-        const int chunk = (((d & 3) * 16 + a_col) >> 3) ^ lr;
-        ldm_x4_trans(
-            value, &sv[cur][d >> 2][(2 * t + (lu & 1)) * 8 + lr][chunk * 8]);
-        mma_bf16(output[d], prob[t], value, output[d]);
+        for (int d = 0; d < kHeadMmaTiles; ++d) {
+          MmaOperand value;
+          const int chunk = (((d & 3) * 16 + a_col) >> 3) ^ lr;
+          ldm_x4_trans(
+              value, &sv[cur][d >> 2][(2 * t + (lu & 1)) * 8 + lr][chunk * 8]);
+          mma_bf16(output[d], prob[t], value, output[d]);
+        }
       }
     }
   }
@@ -318,12 +403,17 @@ __global__ __launch_bounds__(Pack * 32) void swa_aiu_direct_kernel(Args p) {
 #endif
 }
 
-// Multi-split (Split in {2, 4}) Pack x Split AIU pipeline with per-split
+// Multi-split Pack x Split AIU pipeline with per-split
 // bar.sync and zero-division bank-conflict-free parallel FP32 epilogue.
-template <int Pack, int Split>
+template <int Pack, int Split, bool SingleBuffer = false, int PageTokens = 64>
 __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_kernel(
     Args p) {
 #if __HGGC_ARCH__ >= 150
+  static_assert(PageTokens == 64 || PageTokens == 32,
+                "swa_aiu_split_kernel only supports PageTokens in {32, 64}");
+  constexpr int kNT = PageTokens / 16;
+  constexpr int kPageShift = PageTokens == 64 ? 6 : 5;
+  constexpr int kSubpageMask = 64 / PageTokens - 1;
   constexpr float kLog2e = 1.4426950408889634f;
   const int warp = __builtin_ppu_to_uniform_b32(threadIdx.x >> 5);
   const int split_id = warp / Pack;
@@ -342,15 +432,15 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_kernel(
 
   const int cta_lo = max(0, (end_base - 1) - 511);
   const int cta_hi = (end_base - 1) + (Pack - 1);
-  const int p_start_all = cta_lo >> 6;
-  const int p_end_all = (cta_hi >= 0) ? (cta_hi >> 6) : -1;
+  const int p_start_all = cta_lo >> kPageShift;
+  const int p_end_all = (cta_hi >= 0) ? (cta_hi >> kPageShift) : -1;
 
   const int my_p0 = p_start_all + split_id;
   const bool has_work = (my_p0 <= p_end_all);
 
   __shared__ __align__(128) union {
     struct {
-      __ppu_bfloat16 kv_buf[Split][2][3][64][64];
+      __ppu_bfloat16 kv_buf[Split][SingleBuffer ? 1 : 2][3][PageTokens][64];
     } kv;
     struct {
       float all[Pack][Split][16][kHeadDimPad];
@@ -364,13 +454,20 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_kernel(
   const int32_t* tbl = p.table + int64_t(request) * p.table_stride;
 
   if (has_work && tok_id == 0) {
-    const int phys0 = load_phys_page(tbl, my_p0, p.table_width, p.num_pages);
-    copy_page64(&smem.kv.kv_buf[split_id][0][0][0][0],
-                p.k + int64_t(phys0) * p.kp, p.kt * 2);
+    int phys0, tok0;
+    resolve_page64(tbl, my_p0 >> (6 - kPageShift), p.table_width, p.num_pages,
+                   p.sub_pages_per_block, phys0, tok0);
+    tok0 += (my_p0 & kSubpageMask) * PageTokens;
+    copy_page_tile<PageTokens>(&smem.kv.kv_buf[split_id][0][0][0][0],
+                               p.k + int64_t(phys0) * p.kp + int64_t(tok0) * p.kt,
+                               p.kt * 2);
     asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
-    copy_page64(&smem.kv.kv_buf[split_id][1][0][0][0],
-                p.v + int64_t(phys0) * p.vp, p.vt * 2);
-    asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+    if constexpr (!SingleBuffer) {
+      copy_page_tile<PageTokens>(&smem.kv.kv_buf[split_id][1][0][0][0],
+                                 p.v + int64_t(phys0) * p.vp + int64_t(tok0) * p.vt,
+                                 p.vt * 2);
+      asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+    }
   }
 
   MmaOperand qfrag[kHeadMmaTiles];
@@ -396,7 +493,11 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_kernel(
     const bool has_next = (next_pg <= p_end_all);
 
     if (tok_id == 0) {
-      asm volatile("ppu.cp.async.wait_group 1;\n\t" ::: "memory");
+      if constexpr (SingleBuffer) {
+        asm volatile("ppu.cp.async.wait_group 0;\n\t" ::: "memory");
+      } else {
+        asm volatile("ppu.cp.async.wait_group 1;\n\t" ::: "memory");
+      }
     }
     sync_split<Pack>(split_id);
 
@@ -419,9 +520,26 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_kernel(
       }
     }
 
-    const int begin = pg << 6;
+    if constexpr (SingleBuffer) {
+      // Reuse the K buffer for V after all workers have consumed K.
+      sync_split<Pack>(split_id);
+      if (tok_id == 0) {
+        int phys, tok;
+        resolve_page64(tbl, pg >> (6 - kPageShift), p.table_width, p.num_pages,
+                       p.sub_pages_per_block, phys, tok);
+        tok += (pg & kSubpageMask) * PageTokens;
+        copy_page_tile<PageTokens>(&smem.kv.kv_buf[split_id][0][0][0][0],
+                                   p.v + int64_t(phys) * p.vp + int64_t(tok) * p.vt,
+                                   p.vt * 2);
+        asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+      }
+    }
+
+    const int begin = pg << kPageShift;
+    const bool valid_page = is_valid_page64(
+        tbl, pg >> (6 - kPageShift), p.table_width, p.num_pages, p.sub_pages_per_block);
     float peak[2] = {-INFINITY, -INFINITY};
-    if (begin >= lo && begin + 63 <= pos) {
+    if (valid_page && begin >= lo && begin + PageTokens - 1 <= pos) {
 #pragma unroll
       for (int t = 0; t < kNT; ++t) {
 #pragma unroll
@@ -436,7 +554,8 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_kernel(
         for (int i = 0; i < 8; ++i) {
           const int col = begin + (2 * t + (i >> 2)) * 8 + 2 * t0 + (i & 1);
           const int tau = (i >> 1) & 1;
-          const float x = (col >= lo && col <= pos) ? scores[t].x[i] : -INFINITY;
+          const float x =
+              (valid_page && col >= lo && col <= pos) ? scores[t].x[i] : -INFINITY;
           scores[t].x[i] = x;
           peak[tau] = fmaxf(peak[tau], x);
         }
@@ -489,35 +608,51 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_kernel(
     }
     sync_split<Pack>(split_id);
 
-    if (tok_id == 0 && has_next) {
-      const int phys_n =
-          load_phys_page(tbl, next_pg, p.table_width, p.num_pages);
-      copy_page64(&smem.kv.kv_buf[split_id][0][0][0][0],
-                  p.k + int64_t(phys_n) * p.kp, p.kt * 2);
-      asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+    if constexpr (!SingleBuffer) {
+      if (tok_id == 0 && has_next) {
+        int phys_n, tok_n;
+        resolve_page64(tbl, next_pg >> (6 - kPageShift), p.table_width, p.num_pages,
+                       p.sub_pages_per_block, phys_n, tok_n);
+        tok_n += (next_pg & kSubpageMask) * PageTokens;
+        copy_page_tile<PageTokens>(&smem.kv.kv_buf[split_id][0][0][0][0],
+                                   p.k + int64_t(phys_n) * p.kp + int64_t(tok_n) * p.kt,
+                                   p.kt * 2);
+        asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
+      }
     }
 
+    if (valid_page) {
 #pragma unroll
-    for (int t = 0; t < kNT; ++t) {
+      for (int t = 0; t < kNT; ++t) {
 #pragma unroll
-      for (int d = 0; d < kHeadMmaTiles; ++d) {
-        MmaOperand value;
-        const int chunk = (((d & 3) * 16 + a_col) >> 3) ^ lr;
-        ldm_x4_trans(
-            value,
-            &smem.kv.kv_buf[split_id][1][d >> 2][(2 * t + (lu & 1)) * 8 + lr]
-                           [chunk * 8]);
-        mma_bf16(output[d], prob[t], value, output[d]);
+        for (int d = 0; d < kHeadMmaTiles; ++d) {
+          MmaOperand value;
+          const int chunk = (((d & 3) * 16 + a_col) >> 3) ^ lr;
+          ldm_x4_trans(
+              value,
+              &smem.kv.kv_buf[split_id][SingleBuffer ? 0 : 1][d >> 2]
+                             [(2 * t + (lu & 1)) * 8 + lr][chunk * 8]);
+          mma_bf16(output[d], prob[t], value, output[d]);
+        }
       }
     }
 
     if (has_next) {
       sync_split<Pack>(split_id);
       if (tok_id == 0) {
-        const int phys_n =
-            load_phys_page(tbl, next_pg, p.table_width, p.num_pages);
-        copy_page64(&smem.kv.kv_buf[split_id][1][0][0][0],
-                    p.v + int64_t(phys_n) * p.vp, p.vt * 2);
+        int phys_n, tok_n;
+        resolve_page64(tbl, next_pg >> (6 - kPageShift), p.table_width, p.num_pages,
+                       p.sub_pages_per_block, phys_n, tok_n);
+        tok_n += (next_pg & kSubpageMask) * PageTokens;
+        if constexpr (SingleBuffer) {
+          copy_page_tile<PageTokens>(&smem.kv.kv_buf[split_id][0][0][0][0],
+                                     p.k + int64_t(phys_n) * p.kp + int64_t(tok_n) * p.kt,
+                                     p.kt * 2);
+        } else {
+          copy_page_tile<PageTokens>(&smem.kv.kv_buf[split_id][1][0][0][0],
+                                     p.v + int64_t(phys_n) * p.vp + int64_t(tok_n) * p.vt,
+                                     p.vt * 2);
+        }
         asm volatile("ppu.cp.async.commit_group;\n\t" ::: "memory");
       }
     }
@@ -567,12 +702,15 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_kernel(
   }
   __syncthreads();
 
-  constexpr int kHeadsPerSplit = 16 / Split;
+  constexpr int kHeadsPerSplit = (16 + Split - 1) / Split;
   const int h_base = split_id * kHeadsPerSplit;
   __ppu_bfloat16* out_tok = p.out + int64_t(first_token + tok_id) * p.os;
 #pragma unroll
   for (int hi = 0; hi < kHeadsPerSplit; ++hi) {
     const int h = h_base + hi;
+    if constexpr (16 % Split != 0) {
+      if (h >= 16) continue;
+    }
     const float g = s_gates[tok_id][h];
     float ws[Split];
 #pragma unroll
@@ -598,6 +736,7 @@ __global__ __launch_bounds__(Pack * Split * 32) void swa_aiu_split_kernel(
 }
 
 #include "step5_swa_decode_fp8.cuh"
+#include "step5_swa_prefill.cuh"
 
 void run(const at::Tensor& query, const at::Tensor& key_cache,
          const at::Tensor& value_cache, const at::Tensor& block_table,
@@ -636,11 +775,12 @@ void run(const at::Tensor& query, const at::Tensor& key_cache,
   TORCH_CHECK(query.dim() == 3 && query.size(1) == 16 &&
                   query.size(2) == kHeadDim,
               "step5_swa_native_decode expects query shape [tokens, 16, 192]");
-  TORCH_CHECK(key_cache.dim() == 4 && key_cache.size(1) == 64 &&
-                  key_cache.size(2) == 1 && key_cache.size(3) == kHeadDim &&
-                  value_cache.dim() == 4 && value_cache.size(1) == 64 &&
+  TORCH_CHECK(key_cache.dim() == 4 && key_cache.size(1) >= 64 &&
+                  (key_cache.size(1) % 64) == 0 && key_cache.size(2) == 1 &&
+                  key_cache.size(3) == kHeadDim && value_cache.dim() == 4 &&
+                  value_cache.size(1) == key_cache.size(1) &&
                   value_cache.size(2) == 1 && value_cache.size(3) == kHeadDim,
-              "step5_swa_native_decode expects KV shape [pages, 64, 1, 192]");
+              "step5_swa_native_decode expects KV shape [pages, 64*k, 1, 192]");
   TORCH_CHECK(output.sizes() == query.sizes() && gate.dim() == 2 &&
                   gate.size(0) == query.size(0) && gate.size(1) == 16,
               "step5_swa_native_decode output/gate shape mismatch");
@@ -648,15 +788,28 @@ void run(const at::Tensor& query, const at::Tensor& key_cache,
                   value_cache.stride(3) == 1 && output.stride(2) == 1 &&
                   block_table.stride(1) == 1,
               "step5_swa_native_decode expects unit last-dim strides");
+  const int64_t kv_stride_align = fp8_kv ? 15 : 7;
   TORCH_CHECK((reinterpret_cast<uintptr_t>(query.data_ptr()) & 3) == 0 &&
                   (reinterpret_cast<uintptr_t>(output.data_ptr()) & 3) == 0 &&
                   (query.stride(0) & 1) == 0 && (query.stride(1) & 1) == 0 &&
                   (output.stride(0) & 1) == 0 && (output.stride(1) & 1) == 0,
               "step5_swa_native_decode expects 4-byte aligned query/output with even outer strides");
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(key_cache.data_ptr()) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(value_cache.data_ptr()) & 15) == 0 &&
+                  (key_cache.stride(0) & kv_stride_align) == 0 &&
+                  (key_cache.stride(1) & kv_stride_align) == 0 &&
+                  (value_cache.stride(0) & kv_stride_align) == 0 &&
+                  (value_cache.stride(1) & kv_stride_align) == 0,
+              "step5_swa_native_decode expects 16-byte aligned KV cache");
   const int64_t rows = query.size(0);
   TORCH_CHECK(query_len > 0 && pack > 0 && rows % pack == 0 &&
-                  query_len % pack == 0,
+                  query_len % pack == 0 && rows % query_len == 0,
               "step5_swa_native_decode invalid rows/query_len/pack");
+  TORCH_CHECK(block_table.dim() == 2 && seq_lens.dim() == 1 &&
+                  block_table.size(0) >= rows / query_len &&
+                  seq_lens.size(0) >= rows / query_len &&
+                  key_cache.size(0) > 0 && value_cache.size(0) > 0,
+              "step5_swa_native_decode invalid block_table/seq_lens/kv_pages");
   if (rows == 0) return;
 
   Args p{};
@@ -683,6 +836,7 @@ void run(const at::Tensor& query, const at::Tensor& key_cache,
   p.query_len = static_cast<int>(query_len);
   p.table_width = static_cast<int>(block_table.size(1));
   p.num_pages = static_cast<int>(std::min(key_cache.size(0), value_cache.size(0)));
+  p.sub_pages_per_block = static_cast<int>(key_cache.size(1) / 64);
   p.k_scale_ptr = (fp8_kv && k_scale) ? k_scale->data_ptr<float>() : nullptr;
   p.v_scale_ptr = (fp8_kv && v_scale) ? v_scale->data_ptr<float>() : nullptr;
 
@@ -692,10 +846,14 @@ void run(const at::Tensor& query, const at::Tensor& key_cache,
     if (fp8_mma) {
       if (pack == 1 && split == 1) {
         swa_aiu_direct_fp8_kernel<1><<<grid, 32, 0, stream>>>(p);
+      } else if (pack == 1 && split == 2) {
+        swa_aiu_split_fp8_kernel<1, 2><<<grid, 64, 0, stream>>>(p);
       } else if (pack == 1 && split == 4) {
         swa_aiu_split_fp8_kernel<1, 4><<<grid, 128, 0, stream>>>(p);
       } else if (pack == 2 && split == 1) {
         swa_aiu_direct_fp8_kernel<2><<<grid, 64, 0, stream>>>(p);
+      } else if (pack == 2 && split == 2) {
+        swa_aiu_split_fp8_kernel<2, 2><<<grid, 128, 0, stream>>>(p);
       } else if (pack == 2 && split == 4) {
         swa_aiu_split_fp8_kernel<2, 4><<<grid, 256, 0, stream>>>(p);
       } else if (pack == 4 && split == 1) {
@@ -711,10 +869,14 @@ void run(const at::Tensor& query, const at::Tensor& key_cache,
     } else {
       if (pack == 1 && split == 1) {
         swa_aiu_direct_fp8_f16_kernel<1><<<grid, 32, 0, stream>>>(p);
+      } else if (pack == 1 && split == 2) {
+        swa_aiu_split_fp8_f16_kernel<1, 2><<<grid, 64, 0, stream>>>(p);
       } else if (pack == 1 && split == 4) {
         swa_aiu_split_fp8_f16_kernel<1, 4><<<grid, 128, 0, stream>>>(p);
       } else if (pack == 2 && split == 1) {
         swa_aiu_direct_fp8_f16_kernel<2><<<grid, 64, 0, stream>>>(p);
+      } else if (pack == 2 && split == 2) {
+        swa_aiu_split_fp8_f16_kernel<2, 2><<<grid, 128, 0, stream>>>(p);
       } else if (pack == 2 && split == 4) {
         swa_aiu_split_fp8_f16_kernel<2, 4><<<grid, 256, 0, stream>>>(p);
       } else if (pack == 4 && split == 1) {
@@ -728,10 +890,31 @@ void run(const at::Tensor& query, const at::Tensor& key_cache,
                     pack, ", ", split, ")");
       }
     }
-  } else if (pack == 4 && split == 1) {
-    swa_aiu_direct_kernel<4><<<grid, 128, 0, stream>>>(p);
+  } else if (pack == 1 && split == 1) {
+    swa_aiu_direct_kernel<1><<<grid, 32, 0, stream>>>(p);
+  } else if (pack == 1 && split == 2) {
+    swa_aiu_split_kernel<1, 2><<<grid, 64, 0, stream>>>(p);
+  } else if (pack == 1 && split == 4) {
+    swa_aiu_split_kernel<1, 4><<<grid, 128, 0, stream>>>(p);
+  } else if (pack == 1 && split == 5 && query_len == 1) {
+    // A 512-token window spans at most nine B64 pages. Five warps
+    // each transfer at most two pages (or four half-page tiles).
+    if (rows > 39) {
+      // Double-buffer half pages while keeping two CTAs resident per SM.
+      swa_aiu_split_kernel<1, 5, false, 32><<<grid, 160, 0, stream>>>(p);
+    } else if (rows > 36) {
+      swa_aiu_split_kernel<1, 5, true><<<grid, 160, 0, stream>>>(p);
+    } else {
+      swa_aiu_split_kernel<1, 5><<<grid, 160, 0, stream>>>(p);
+    }
+  } else if (pack == 2 && split == 1) {
+    swa_aiu_direct_kernel<2><<<grid, 64, 0, stream>>>(p);
+  } else if (pack == 2 && split == 2) {
+    swa_aiu_split_kernel<2, 2><<<grid, 128, 0, stream>>>(p);
   } else if (pack == 2 && split == 4) {
     swa_aiu_split_kernel<2, 4><<<grid, 256, 0, stream>>>(p);
+  } else if (pack == 4 && split == 1) {
+    swa_aiu_direct_kernel<4><<<grid, 128, 0, stream>>>(p);
   } else if (pack == 4 && split == 2) {
     swa_aiu_split_kernel<4, 2><<<grid, 256, 0, stream>>>(p);
   } else if (pack == 4 && split == 4) {
@@ -746,14 +929,24 @@ void run(const at::Tensor& query, const at::Tensor& key_cache,
 }  // namespace step5_swa_native
 
 TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
-  m.def(
-      "step5_swa_native_decode(Tensor query, Tensor key_cache, "
+  const std::string args =
+      "(Tensor query, Tensor key_cache, "
       "Tensor value_cache, Tensor block_table, Tensor seq_lens, Tensor gate, "
       "Tensor(a!) output, float scale, int query_len, int pack, "
       "int split, Tensor? k_scale=None, Tensor? v_scale=None, "
-      "bool fp8_mma=True) -> ()");
+      "bool fp8_mma=True) -> ()";
+  m.def((std::string("step5_swa_native_decode") + args).c_str());
+  m.def((std::string("step5_swa_native_decode.split5") + args).c_str());
+  m.def(
+      "step5_swa_native_prefill(Tensor query, Tensor key_cache, "
+      "Tensor value_cache, Tensor block_table, Tensor query_start_loc, "
+      "Tensor seq_lens, Tensor? gate, Tensor(a!) output, float scale, "
+      "int max_query_len, int pack=8, Tensor? q_scale=None, "
+      "Tensor? k_scale=None, Tensor? v_scale=None) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
   m.impl("step5_swa_native_decode", &step5_swa_native::run);
+  m.impl("step5_swa_native_decode.split5", &step5_swa_native::run);
+  m.impl("step5_swa_native_prefill", &step5_swa_native::run_prefill);
 }

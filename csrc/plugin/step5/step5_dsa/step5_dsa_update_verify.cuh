@@ -57,6 +57,7 @@ __device__ __forceinline__ float uv_block_max256(float v, int lane, int warp,
   float m = sh_rmax[0];
 #pragma unroll
   for (int w = 1; w < 8; ++w) m = uv_max_nan(m, sh_rmax[w]);
+  __syncthreads();
   return m;
 }
 

@@ -189,6 +189,8 @@ def test_fallback_gate_rejects_both_masks():
         "dtype",
         "rows",
         "page",
+        "wide-page",
+        "non-mult64-page",
         "stride",
         "window",
         "mtp",
@@ -214,7 +216,9 @@ def test_mtp_swa_kernel_dispatch(monkeypatch, change):
 
     def optimized(*args, **kwargs):
         assert args[-1] == cfg["query_len"]
-        assert kwargs["pack"] == (2 if change in (None, "packed") else cfg["pack"])
+        assert kwargs["pack"] == (
+            2 if change in (None, "packed", "wide-page") else cfg["pack"]
+        )
         calls.append("optimized")
 
     def fallback(*args, **kwargs):
@@ -253,6 +257,10 @@ def test_mtp_swa_kernel_dispatch(monkeypatch, change):
         cfg.update(pack=4, splits=2)
     elif change == "page":
         kv.shape = (32, 32, 1, 192)
+    elif change == "wide-page":
+        kv.shape = (32, 192, 1, 192)
+    elif change == "non-mult64-page":
+        kv.shape = (32, 96, 1, 192)
     elif change == "stride":
         table.stride = lambda _: 2
     elif change in ("window", "mtp", "splits", "pack"):
@@ -266,6 +274,7 @@ def test_mtp_swa_kernel_dispatch(monkeypatch, change):
     ns["swa_decode_gated"](q, kv, kv, table, None, None, q, **cfg)
     assert calls == [
         "optimized"
-        if change in (None, "single", "verify-two", "verify-three", "packed")
+        if change
+        in (None, "single", "verify-two", "verify-three", "packed", "wide-page")
         else "fallback"
     ]

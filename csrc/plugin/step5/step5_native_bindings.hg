@@ -7,7 +7,9 @@
 namespace NS { \
 void run(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, \
          const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, \
-         const at::Tensor&, int64_t, double, int64_t); \
+         const at::Tensor&, int64_t, double, int64_t, \
+         const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, \
+         const std::optional<at::Tensor>&); \
 }
 DECLARE_PREFILL(step5_native_prefill_h8)
 DECLARE_PREFILL(step5_native_prefill_h16)
@@ -17,12 +19,16 @@ namespace step5_native_bindings {
 void prefill(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions,
     const at::Tensor& table, const at::Tensor& owners, const at::Tensor& pos,
     const at::Tensor& tiles, const at::Tensor& out, int64_t logical_regions,
-    double scale, int64_t query_tile) {
+    double scale, int64_t query_tile,
+    const std::optional<at::Tensor>& k_scale,
+    const std::optional<at::Tensor>& v_scale,
+    const std::optional<at::Tensor>& gate) {
   step5_native_checks::prefill(q, cache, regions, table, owners, pos, tiles, out,
-                              logical_regions, scale, query_tile);
+                              logical_regions, scale, query_tile, k_scale, v_scale, gate);
   const auto starts = tiles.select(0, 0), ends = tiles.select(0, 1);
   auto run = q.size(1) == 8 ? step5_native_prefill_h8::run : step5_native_prefill_h16::run;
-  run(q, cache, regions, table, owners, pos, starts, ends, out, logical_regions, scale, query_tile);
+  run(q, cache, regions, table, owners, pos, starts, ends, out, logical_regions, scale, query_tile,
+      k_scale, v_scale, gate);
 }
 void decode(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regions,
     const at::Tensor& table, const at::Tensor& pos, const at::Tensor& active,
@@ -35,11 +41,13 @@ void decode(const at::Tensor& q, const at::Tensor& cache, const at::Tensor& regi
   step5_native_decode::run(q, cache, regions, table, pos, active, out, gate, query_len, clear_inactive,
                            scale, paired, preprepared, k_scale, v_scale, fp8_mma);
 }
+bool decode_has_extended_prepared() { return true; }
 }
 TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
   m.def("step5_dsa_native_prefill(Tensor query, Tensor cache, Tensor regions, Tensor table, "
         "Tensor owners, Tensor positions, Tensor tiles, Tensor(a!) output, int logical_regions, "
-        "float scale, int query_tile=0) -> ()");
+        "float scale, int query_tile=0, Tensor? k_scale=None, Tensor? v_scale=None, "
+        "Tensor? gate=None) -> ()");
   constexpr const char* decode_args =
         "(Tensor query, Tensor cache, Tensor regions, Tensor table, "
         "Tensor positions, Tensor active, Tensor(a!) output, float scale, int query_len=1, "
@@ -47,6 +55,8 @@ TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
         "Tensor? k_scale=None, Tensor? v_scale=None, bool fp8_mma=True) -> ()";
   m.def((std::string("step5_dsa_native_decode") + decode_args).c_str());
   m.def((std::string("step5_dsa_native_decode.wide") + decode_args).c_str());
+  m.def("step5_dsa_native_decode_has_extended_prepared() -> bool",
+        &step5_native_bindings::decode_has_extended_prepared);
 }
 TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
   m.impl("step5_dsa_native_prefill", &step5_native_bindings::prefill);

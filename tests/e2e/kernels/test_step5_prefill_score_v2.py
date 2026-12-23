@@ -374,3 +374,62 @@ def test_bucketed_native_prefill_scores_and_pages(next_n):
     )
     torch.testing.assert_close(a, b, atol=0, rtol=0)
     torch.testing.assert_close(pages_a, pages_b, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("block_size", [64, 128, 192, 256, 384])
+@pytest.mark.parametrize("regions", [513, 4095, 8192])
+def test_prefill_score_v2_direct_pack_h4_bit_exact(block_size, regions):
+    """Single-pass pack_summary_pages_h4 + prefill_score_native(8192) is bit-exact."""
+    import torch
+    from vllm.models.step5.nvidia.ops import sparse_indexer
+
+    from vllm_sail import _custom_ops
+
+    if (
+        _custom_ops.step5_dsa_prefill_score_native_op() is None
+        or _custom_ops.step5_dsa_pack_summary_pages_h4_op() is None
+    ):
+        pytest.skip("Requires native prefill score and pack_summary_pages_h4 ops")
+
+    torch.manual_seed(77 + block_size + regions)
+    rpb = block_size // 8
+    batch = 4
+    pages = ((regions + 127) // 128) * 4
+    cols = (regions + rpb - 1) // rpb + 1
+    cache_blocks = batch * cols + 5
+    mean = torch.randint(
+        0, 240, (cache_blocks, rpb + 1, 256), dtype=torch.uint8, device="cuda"
+    )[:, :rpb]
+    bt = (
+        torch.randperm(batch * cols, dtype=torch.int32, device="cuda")
+        .view(batch, cols)
+        .contiguous()
+    )
+    bt[:, -1] = -1
+
+    packed_leg, pages_leg, _ = sparse_indexer._pack_summaries(mean, bt, regions)
+    assert pages_leg == pages
+
+    packed_h4 = torch.empty((batch * pages, 8192), dtype=torch.uint8, device="cuda")
+    _custom_ops.step5_dsa_pack_summary_pages_h4(mean, bt, packed_h4, regions, pages)
+
+    rows = 128
+    query = (torch.randn(rows, 1, 4, 256, device="cuda") / 8).to(torch.float8_e4m3fn)
+    weights = torch.randn(rows, 1, 4, device="cuda", dtype=torch.float32)
+    lengths = torch.randint(1, regions + 1, (rows,), dtype=torch.int32, device="cuda")
+    spans = torch.tensor(
+        [(i * 32, 32, i % batch) for i in range(rows // 32)],
+        dtype=torch.int32,
+        device="cuda",
+    )
+
+    out_leg = torch.empty((rows, regions), dtype=torch.float32, device="cuda")
+    out_fus = torch.empty((rows, regions), dtype=torch.float32, device="cuda")
+    _custom_ops.step5_dsa_prefill_score_native(
+        query, packed_leg, weights, lengths, spans, out_leg, regions, pages, 1
+    )
+    _custom_ops.step5_dsa_prefill_score_native(
+        query, packed_h4, weights, lengths, spans, out_fus, regions, pages, 1
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_leg, out_fus)

@@ -131,3 +131,96 @@ def test_qknorm_rope_cache(
     fallback = run(_custom_ops.fused_qknorm_rope_cache, cache)
     for got, want in zip(fallback, expected, strict=True):
         torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "rows,heads,kv_heads", [(33, 16, 1), (257, 8, 2), (4099, 16, 1)]
+)
+@pytest.mark.parametrize("fp8_q", [False, True])
+def test_sliding_paired_grouped_fp8(rows, heads, kv_heads, fp8_q):
+    import torch
+    from vllm.platforms import current_platform
+
+    from vllm_sail.models.step5.ops.sliding_qknorm_rope_cache import (
+        sliding_paired,
+        sliding_paired_launch_config,
+    )
+
+    if not current_platform.is_ppu() or not current_platform.has_device_capability(89):
+        pytest.skip("Requires Zhenwu M890 PPU (FP8)")
+    torch.manual_seed(7)
+    dim, page_size = 192, 192
+    qkv = torch.randn(
+        rows, (heads + 2 * kv_heads) * dim, device="cuda", dtype=torch.bfloat16
+    )
+    qw = torch.randn(dim, device="cuda", dtype=torch.float32) * 0.1
+    kw = torch.randn(dim, device="cuda", dtype=torch.float32) * 0.1
+    angles = torch.randn(64, dim // 2, device="cuda")
+    rope = torch.cat((angles.cos(), angles.sin()), dim=1).to(torch.bfloat16)
+    positions = torch.arange(rows, device="cuda", dtype=torch.int64) % 64
+    blocks = (rows + page_size - 1) // page_size + 1
+    slots = torch.arange(rows, device="cuda", dtype=torch.int64)
+    slots[::11] = -1
+    k_scale = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+    v_scale = torch.tensor([0.25], device="cuda", dtype=torch.float32)
+    q_scale = torch.tensor([0.4], device="cuda", dtype=torch.float32)
+    kc_ref = torch.zeros(
+        (blocks, page_size, kv_heads, dim), device="cuda", dtype=torch.float8_e4m3fn
+    )
+    vc_ref = torch.zeros_like(kc_ref)
+    kc_got = torch.zeros_like(kc_ref)
+    vc_got = torch.zeros_like(kc_ref)
+
+    q_ref, k_ref, v_ref = sliding_paired(
+        qkv,
+        qw,
+        kw,
+        rope,
+        positions,
+        slots,
+        kc_ref,
+        vc_ref,
+        heads,
+        kv_heads,
+        dim,
+        dim,
+        1e-5,
+        1.0,
+        tile=4,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        q_scale=q_scale if fp8_q else None,
+        fp8_q=fp8_q,
+        num_warps=2,
+        q_group=1,
+    )
+    tile, num_warps, q_group = sliding_paired_launch_config(rows, heads)
+    assert q_group in (2, 4)
+    q_got, k_got, v_got = sliding_paired(
+        qkv,
+        qw,
+        kw,
+        rope,
+        positions,
+        slots,
+        kc_got,
+        vc_got,
+        heads,
+        kv_heads,
+        dim,
+        dim,
+        1e-5,
+        1.0,
+        tile=tile,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        q_scale=q_scale if fp8_q else None,
+        fp8_q=fp8_q,
+        num_warps=num_warps,
+        q_group=q_group,
+    )
+    torch.testing.assert_close(q_got.float(), q_ref.float(), atol=0, rtol=0)
+    torch.testing.assert_close(k_got, k_ref, atol=0, rtol=0)
+    torch.testing.assert_close(v_got, v_ref, atol=0, rtol=0)
+    torch.testing.assert_close(kc_got.float(), kc_ref.float(), atol=0, rtol=0)
+    torch.testing.assert_close(vc_got.float(), vc_ref.float(), atol=0, rtol=0)

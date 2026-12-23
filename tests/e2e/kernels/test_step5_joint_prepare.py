@@ -17,7 +17,7 @@ def _setup(monkeypatch, half=False):
     vllm_sail.register_out_of_tree()
 
 
-def _assert_equivalent(actual, expected, *, per_token=False):
+def _assert_equivalent(actual, expected, *, per_token=False, multiwarp_bf16=False):
     import torch
 
     for x, y in zip(actual, expected, strict=True):
@@ -34,6 +34,13 @@ def _assert_equivalent(actual, expected, *, per_token=False):
                 assert (x - y).abs().max().item() <= 1
                 assert (x != y).sum().item() <= 32
                 continue
+        if multiwarp_bf16 and x.dtype == torch.bfloat16:
+            # _sliding_paired_grouped uses tile=4, num_warps=2 (2-warp reduction
+            # order) vs 1-warp joint_prepare; match test_step5_qknorm_rope_cache
+            # tolerance and verify >99.999% bitwise identity.
+            torch.testing.assert_close(x, y, atol=0.008, rtol=0.008)
+            assert (x != y).sum().item() <= max(4, x.numel() // 100000)
+            continue
         torch.testing.assert_close(x, y, atol=0, rtol=0)
 
 
@@ -233,10 +240,18 @@ def test_prefill_joint_model_entry(monkeypatch, rows, half, heads, main_rotary, 
 
     def check_prepared(_pos, _hidden, q, k, v, *, prepared_indexer, **kwargs):
         assert prepared_indexer is not None
-        _assert_equivalent((q, k), expected_main)
+        _assert_equivalent(
+            (q, k),
+            expected_main,
+            multiwarp_bf16=(main_rotary == 192 and rows > 128),
+        )
         _assert_equivalent((v,), (qkv[:, (nq + 1) * 192 :],))
         _assert_equivalent(prepared_indexer[:3], expected_index, per_token=rows >= 1024)
-        _assert_equivalent((cache, vc), expected_cache)
+        _assert_equivalent(
+            (cache, vc),
+            expected_cache,
+            multiwarp_bf16=(main_rotary == 192 and rows > 128),
+        )
         assert not prepared_indexer[-1]
         return q, gate
 

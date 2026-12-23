@@ -577,7 +577,7 @@ def joint_prepare(
     )
     index_q = q if q.dtype == torch.float16 else q.view(torch.uint8)
     main_heads = nq + 2 * nk
-    paired = rotary == 192 and tokens >= 512
+    paired = rotary == 192
     scale_is_inv = False
     ks_arg, vs_arg = k_scale, v_scale
     if fp8_kv:
@@ -694,4 +694,309 @@ def joint_prepare(
             num_warps=1,
             enable_fp_fusion=False,
         )
+    return q, k, w, main_q, main_k, main_v
+
+
+def can_fused_joint_prepare_update(
+    query,
+    key,
+    weights,
+    q_weight,
+    k_weight,
+    k_bias,
+    cos_sin_cache,
+    positions,
+    zero_centered,
+    main_inputs,
+    z,
+    verify_slots,
+    query_start_loc,
+    seq_lens,
+    ring_base,
+    mean,
+    ring,
+    ring_capacity,
+) -> bool:
+    """Return True if the 1-launch HGGC fused decode prepare+update kernel can run."""
+    from vllm.platforms import current_platform
+
+    from vllm_sail import _custom_ops
+
+    if (
+        not current_platform.is_ppu()
+        or not current_platform.has_device_capability(89)
+        or indexer_fp16()
+        or _custom_ops.step5_dsa_joint_prepare_update_op() is None
+    ):
+        return False
+    (
+        qkv,
+        main_qw,
+        main_kw,
+        main_rope,
+        main_slots,
+        kc,
+        vc,
+        nq,
+        nk,
+        rotary,
+        _main_eps,
+        _main_bias,
+        k_scale,
+        v_scale,
+    ) = main_inputs
+    tokens = query.shape[0]
+    requests = seq_lens.shape[0] if seq_lens.ndim == 1 else 0
+    if not (0 < tokens <= 1024 and requests > 0):
+        return False
+    if (
+        query.ndim != 2
+        or key.ndim != 2
+        or (weights is not None and weights.ndim != 2)
+        or cos_sin_cache.ndim != 2
+        or qkv.ndim != 2
+        or main_rope.ndim != 2
+        or z.ndim not in (2, 3)
+        or mean.ndim != 3
+        or ring.ndim != 2
+        or kc.ndim != 4
+        or vc.shape != kc.shape
+    ):
+        return False
+    heads = query.shape[1] // 256
+    if (
+        query.shape[1] % 256 != 0
+        or (nq, heads, cos_sin_cache.shape[1]) not in ((16, 4, 32), (8, 8, 64))
+        or nk != 1
+        or rotary != 64
+        or main_rope.shape[1] != 64
+        or key.shape != (tokens, 256)
+        or (weights is not None and weights.shape != (tokens, heads))
+        or z.shape[0] != tokens
+        or z.shape[-1] != 256
+        or qkv.shape != (tokens, (nq + 2) * 192)
+        or kc.shape[2:] != (1, 192)
+        or mean.shape[2] != 256
+        or mean.shape[1] * 8 != kc.shape[1]
+        or ring.shape[1] != 512
+        or ring_capacity < 8
+        or float(zero_centered) != 1.0
+    ):
+        return False
+    dev = query.device
+    device_tensors = [
+        key,
+        q_weight,
+        k_weight,
+        k_bias,
+        cos_sin_cache,
+        positions,
+        z,
+        verify_slots,
+        query_start_loc,
+        seq_lens,
+        ring_base,
+        mean,
+        ring,
+        qkv,
+        main_qw,
+        main_kw,
+        main_rope,
+        main_slots,
+        kc,
+        vc,
+    ]
+    if weights is not None:
+        device_tensors.append(weights)
+    if not query.is_cuda or any(t.device != dev for t in device_tensors):
+        return False
+    fp8_kv = kc.dtype != torch.bfloat16
+    if (
+        query.dtype != torch.bfloat16
+        or key.dtype != torch.bfloat16
+        or z.dtype != torch.bfloat16
+        or ring.dtype != torch.bfloat16
+        or qkv.dtype != torch.bfloat16
+        or (
+            weights is not None and weights.dtype not in (torch.float32, torch.bfloat16)
+        )
+        or q_weight.dtype not in (torch.bfloat16, torch.float32)
+        or k_weight.dtype != q_weight.dtype
+        or k_bias.dtype != q_weight.dtype
+        or cos_sin_cache.dtype not in (torch.bfloat16, torch.float32)
+        or main_qw.dtype not in (torch.bfloat16, torch.float32)
+        or main_kw.dtype != main_qw.dtype
+        or main_rope.dtype not in (torch.bfloat16, torch.float32)
+        or mean.dtype != torch.uint8
+        or vc.dtype != kc.dtype
+        or (fp8_kv and kc.dtype not in (torch.uint8, torch.float8_e4m3fn))
+    ):
+        return False
+    if fp8_kv and any(
+        s is None
+        or not s.is_cuda
+        or s.device != dev
+        or s.dtype != torch.float32
+        or s.numel() != 1
+        for s in (k_scale, v_scale)
+    ):
+        return False
+    if (
+        not positions.is_contiguous()
+        or positions.shape != (tokens,)
+        or positions.dtype != torch.int64
+        or not verify_slots.is_contiguous()
+        or verify_slots.ndim != 1
+        or verify_slots.numel() < tokens
+        or verify_slots.dtype != torch.int64
+        or not main_slots.is_contiguous()
+        or main_slots.ndim != 1
+        or main_slots.numel() > tokens
+        or main_slots.dtype != torch.int64
+        or not query_start_loc.is_contiguous()
+        or query_start_loc.ndim != 1
+        or query_start_loc.numel() < requests + 1
+        or query_start_loc.dtype != torch.int32
+        or not seq_lens.is_contiguous()
+        or seq_lens.dtype != torch.int32
+        or not ring_base.is_contiguous()
+        or ring_base.ndim != 1
+        or ring_base.numel() < tokens
+        or ring_base.dtype != torch.int64
+        or not ring.is_contiguous()
+        or mean.stride(1) != 256
+        or mean.stride(2) != 1
+    ):
+        return False
+    for w_t, dim_n in (
+        (q_weight, 256),
+        (k_weight, 256),
+        (k_bias, 256),
+        (main_qw, 192),
+        (main_kw, 192),
+    ):
+        if (
+            not w_t.is_contiguous()
+            or w_t.shape != (dim_n,)
+            or (w_t.data_ptr() & 15) != 0
+        ):
+            return False
+    for t in (query, key, z, cos_sin_cache, qkv, main_rope):
+        if t.stride(-1) != 1 or (t.stride(0) & 7) != 0 or (t.data_ptr() & 15) != 0:
+            return False
+    if (weights is not None and weights.stride(1) != 1) or (ring.data_ptr() & 15) != 0:
+        return False
+    kv_align = 8 if fp8_kv else 16
+    for c_t in (kc, vc):
+        if (
+            c_t.stride(3) != 1
+            or (c_t.data_ptr() & (kv_align - 1)) != 0
+            or any((c_t.stride(i) & 7) != 0 for i in range(3))
+        ):
+            return False
+    return True
+
+
+def joint_prepare_and_update_verify(
+    query,
+    key,
+    weights,
+    q_weight,
+    k_weight,
+    k_bias,
+    cos_sin_cache,
+    positions,
+    eps,
+    zero_centered,
+    native_rope,
+    main_inputs,
+    z,
+    verify_slots,
+    query_start_loc,
+    seq_lens,
+    ring_base,
+    mean,
+    ring,
+    ring_capacity,
+):
+    """Run the 1-launch HGGC fused DSA decode prepare + CSA update_verify kernel."""
+    from vllm_sail import _custom_ops
+    from vllm_sail.models.step5.ops.qknorm_rope_cache import cached_inv_scale
+
+    (
+        qkv,
+        main_qw,
+        main_kw,
+        main_rope,
+        main_slots,
+        kc,
+        vc,
+        nq,
+        nk,
+        _rotary,
+        main_eps,
+        main_bias,
+        k_scale,
+        v_scale,
+    ) = main_inputs
+    tokens = query.shape[0]
+    heads = query.shape[1] // 256
+    padded = max(heads, 8)
+    q = torch.empty(
+        (tokens, 1, padded, 256), device=query.device, dtype=torch.float8_e4m3fn
+    )
+    k = key.new_empty((tokens, 1, 256))
+    w = weights.new_empty((tokens, 1, padded), dtype=torch.float32)
+    main_q = qkv.new_empty((tokens, nq * 192))
+    main_k = qkv.new_empty((tokens, nk * 192))
+    main_v = qkv[:, (nq + nk) * 192 :]
+    fp8_kv = kc.dtype != torch.bfloat16
+    ks_arg, vs_arg, scale_is_inv = None, None, False
+    if fp8_kv:
+        inv_k, ok_k = cached_inv_scale(k_scale)
+        inv_v, ok_v = cached_inv_scale(v_scale)
+        if ok_k and ok_v:
+            ks_arg, vs_arg, scale_is_inv = inv_k, inv_v, True
+        else:
+            ks_arg, vs_arg = k_scale, v_scale
+    op = _custom_ops.step5_dsa_joint_prepare_update_op()
+    op(
+        query,
+        key,
+        weights,
+        q_weight,
+        k_weight,
+        k_bias,
+        cos_sin_cache,
+        positions,
+        q,
+        k,
+        w,
+        z,
+        verify_slots,
+        query_start_loc,
+        seq_lens,
+        ring_base,
+        mean,
+        ring,
+        qkv,
+        main_qw,
+        main_kw,
+        main_rope,
+        main_slots,
+        kc,
+        vc,
+        main_q,
+        main_k,
+        int(nq),
+        int(ring_capacity),
+        float(eps),
+        float(zero_centered),
+        bool(native_rope),
+        float(main_eps),
+        float(main_bias),
+        ks_arg,
+        vs_arg,
+        scale_is_inv,
+    )
     return q, k, w, main_q, main_k, main_v

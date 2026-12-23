@@ -457,7 +457,7 @@ def _fused_prepare(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Prepare Q and K and scatter K/V into the caller-owned cache."""
     rows = qkv.shape[0]
-    fp8_kv = key_cache.dtype != torch.bfloat16
+    fp8_kv = key_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
     scale_is_inv = False
     ks_arg, vs_arg = k_scale, v_scale
     if fp8_kv:
@@ -465,40 +465,39 @@ def _fused_prepare(
         inv_v, ok_v = cached_inv_scale(v_scale)
         if ok_k and ok_v:
             ks_arg, vs_arg, scale_is_inv = inv_k, inv_v, True
-    # Full RoPE pairs two 96-wide halves. The specialized load is faster
-    # for the measured large sliding shapes with one token per program.
-    if (
-        rotary_dim == 192
-        and rows >= 512
-        and (num_q_heads, num_kv_heads)
-        in (
-            (16, 1),
-            (8, 2),
+    # Full RoPE pairs two 96-wide halves without reloading partners, and
+    # Q-head grouping shares q_weight and cos/sin across adjacent Q heads.
+    if rotary_dim == 192 and rows > 0:
+        from .sliding_qknorm_rope_cache import (
+            sliding_paired,
+            sliding_paired_launch_config,
         )
-    ):
-        from .sliding_qknorm_rope_cache import sliding_paired
 
-        q, k, _ = sliding_paired(
-            qkv,
-            q_weight,
-            k_weight,
-            cos_sin_cache,
-            positions,
-            slot_mapping,
-            key_cache,
-            value_cache,
-            num_q_heads,
-            num_kv_heads,
-            192,
-            rotary_dim,
-            eps,
-            norm_weight_bias,
-            tile=1,
-            k_scale=ks_arg,
-            v_scale=vs_arg,
-            scale_is_inv=scale_is_inv,
-        )
-        return q, k
+        tile, num_warps, q_group = sliding_paired_launch_config(rows, num_q_heads)
+        if triton.cdiv(rows, tile) <= 65535:
+            q, k, _ = sliding_paired(
+                qkv,
+                q_weight,
+                k_weight,
+                cos_sin_cache,
+                positions,
+                slot_mapping,
+                key_cache,
+                value_cache,
+                num_q_heads,
+                num_kv_heads,
+                192,
+                rotary_dim,
+                eps,
+                norm_weight_bias,
+                tile=tile,
+                k_scale=ks_arg,
+                v_scale=vs_arg,
+                num_warps=num_warps,
+                scale_is_inv=scale_is_inv,
+                q_group=q_group,
+            )
+            return q, k
     q_size, kv_size = num_q_heads * 192, num_kv_heads * 192
     q = qkv.new_empty((rows, q_size))
     k = qkv.new_empty((rows, kv_size))

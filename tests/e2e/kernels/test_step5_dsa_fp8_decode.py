@@ -379,3 +379,227 @@ def test_step5_native_decode_fp8_fused_select_and_cudagraph(rows, block_size):
         g.replay()
         torch.cuda.synchronize()
         assert (out_eager.float() - out_graph.float()).abs().max().item() < 1e-3
+
+
+@pytest.mark.parametrize(
+    ("rows", "query_len", "paired_stride"),
+    [
+        (128, 4, False),  # Splits=3, contiguous 1x block_stride
+        (192, 4, True),  # Splits=2
+        (256, 4, False),  # Splits=1 direct write, zero partial/merge
+        (256, 1, False),  # Splits=1 direct write, qlen=1
+        (512, 4, False),  # Splits=3, 128-request large batch
+    ],
+)
+def test_step5_dsa_fp8_decode_large_batch_prepared(rows, query_len, paired_stride):
+    """Verify large-batch FP8 DSA decode (Splits=1/2/3, qlen=1/4, 1x/2x stride)."""
+    import torch
+    import torch.nn.functional as F
+
+    from vllm_sail import _custom_ops
+
+    op = _require_sm89_decode_op()
+    sel_prep = _custom_ops.step5_dsa_decode_select_and_prepare_op()
+    if sel_prep is None:
+        pytest.skip("step5_dsa_decode_select_and_prepare op is not compiled")
+    torch.manual_seed(17 + rows + query_len)
+    heads, block_size, score_regions = 16, 64, 16388
+    pages_per_req = 128
+    reqs = rows // query_len
+    total_pages = 256
+    kv = _make_kv_cache(
+        total_pages, 1, block_size, torch.float8_e4m3fn, paired_stride=paired_stride
+    )
+    q = torch.randn((rows, heads, 192), dtype=torch.bfloat16, device="cuda") * 0.5
+    block_table = torch.randint(
+        0, total_pages, (reqs, pages_per_req), dtype=torch.int32, device="cuda"
+    )
+    scores = torch.randn((rows, score_regions), dtype=torch.float32, device="cuda")
+    cur_reg = pages_per_req * (block_size // 8) - 2
+    current = torch.full((rows,), cur_reg, dtype=torch.int64, device="cuda")
+    positions = current * 8 + 5
+    active = torch.ones((rows,), dtype=torch.bool, device="cuda")
+    active[-2] = False
+    gate = torch.randn((rows, heads), dtype=torch.bfloat16, device="cuda")
+    packed = torch.empty((rows, 513), dtype=torch.int64, device="cuda")
+    k_scale = torch.tensor([0.75], dtype=torch.float32, device="cuda")
+    v_scale = torch.tensor([1.25], dtype=torch.float32, device="cuda")
+    scale = 1.0 / math.sqrt(192.0)
+
+    sel_prep(scores, current, kv, block_table, positions, active, packed, query_len)
+    out = torch.full_like(q, 5.0)
+    op(
+        q,
+        kv,
+        packed,
+        block_table,
+        positions,
+        active,
+        out,
+        scale,
+        query_len,
+        True,
+        gate,
+        True,
+        True,
+        k_scale,
+        v_scale,
+        True,
+    )
+    torch.cuda.synchronize()
+    assert (out[-2] == 0).all(), "inactive row must be zeroed"
+
+    topk_idx = torch.topk(scores[:, :cur_reg], 512, dim=-1).indices.to(torch.int64)
+    ref_regions = torch.cat([topk_idx, current.unsqueeze(-1)], dim=-1)
+    sample = [0, 1, rows // 2, rows - 1]
+    sample_bt = block_table[[r // query_len for r in sample]]
+    ref_sample = _ref_sparse_decode(
+        q[sample],
+        kv,
+        ref_regions[sample],
+        sample_bt,
+        positions[sample],
+        active[sample],
+        scale,
+        1,
+        True,
+        gate[sample],
+        k_scale,
+        v_scale,
+    )
+    out_sample = out[sample]
+    max_abs = (out_sample.float() - ref_sample.float()).abs().max().item()
+    cos = F.cosine_similarity(
+        out_sample.float().flatten(), ref_sample.float().flatten(), dim=0
+    ).item()
+    assert max_abs < 0.02 and cos > 0.999, (
+        f"rows={rows} qlen={query_len}: max_abs={max_abs}, cos={cos}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "query_len", "contiguous_stride"),
+    [
+        (32, 1, True),
+        (64, 4, True),
+        (96, 4, False),
+        (128, 4, True),
+        (256, 4, True),
+    ],
+)
+def test_step5_dsa_bf16_decode_single_wave_splits(rows, query_len, contiguous_stride):
+    """Verify P1-4 BF16 Prepared stream_attention across Splits={1,2,3,4,7}, qlen=1, 1x stride."""
+    import torch
+
+    from vllm_sail import _custom_ops
+
+    op = _require_sm89_decode_op()
+    sel_prep = _custom_ops.step5_dsa_decode_select_and_prepare_op()
+    if sel_prep is None:
+        pytest.skip("step5_dsa_decode_select_and_prepare op is not compiled")
+
+    torch.manual_seed(4041 + rows + query_len)
+    device = "cuda"
+    block_size = 64
+    ctx = 16384
+    num_logical = ctx // block_size
+    num_phys = num_logical + 16
+    requests = rows // query_len
+
+    if contiguous_stride:
+        kv = (
+            torch.randn(
+                (num_phys, 1, block_size, 384), dtype=torch.bfloat16, device=device
+            )
+            * 0.25
+        )
+    else:
+        kv = (
+            torch.randn(
+                (num_phys, 2, block_size, 384), dtype=torch.bfloat16, device=device
+            )
+            * 0.25
+        )[:, :1, :, :]
+    block_table = (
+        torch.randperm(num_phys, dtype=torch.int32, device=device)[:num_logical]
+        .unsqueeze(0)
+        .expand(requests, num_logical)
+        .contiguous()
+    )
+    q = torch.randn((rows, 16, 192), dtype=torch.bfloat16, device=device) * 0.25
+    gate = torch.randn((rows, 16), dtype=torch.bfloat16, device=device)
+    positions = torch.full((rows,), ctx - 1, dtype=torch.int64, device=device)
+    active = torch.ones((rows,), dtype=torch.bool, device=device)
+    active[-2] = False
+
+    scores = torch.randn((rows, 2048), dtype=torch.float32, device=device)
+    current = torch.full((rows,), 2047, dtype=torch.int64, device=device)
+    packed = torch.empty((rows, 513), dtype=torch.int64, device=device)
+    sel_prep(scores, current, kv, block_table, positions, active, packed, query_len)
+
+    scale = 192.0**-0.5
+    out = torch.full_like(q, 1.5)
+    op(
+        q,
+        kv,
+        packed,
+        block_table,
+        positions,
+        active,
+        out,
+        scale,
+        query_len,
+        True,
+        gate,
+        True,
+        True,
+    )
+    torch.cuda.synchronize()
+    assert (out[-2] == 0).all(), "inactive row must be zeroed"
+
+    topk_idx = torch.topk(scores[:, :2047], 512, dim=-1).indices.to(torch.int64)
+    raw_regions = torch.cat([topk_idx, current.unsqueeze(-1)], dim=-1)
+    ref = torch.full_like(q, 1.5)
+    op(
+        q,
+        kv,
+        raw_regions,
+        block_table,
+        positions,
+        active,
+        ref,
+        scale,
+        query_len,
+        True,
+        gate,
+        False,
+        False,
+    )
+    torch.cuda.synchronize()
+    max_abs = (out.float() - ref.float()).abs().max().item()
+    assert torch.isfinite(out).all() and max_abs < 2e-2, (
+        f"BF16 rows={rows} qlen={query_len}: max_abs={max_abs}"
+    )
+
+    if rows >= 192:
+        # Exercise Splits=1 clear_inactive=False (gate=None) preservation
+        out_nc = torch.full_like(q, 2.5)
+        op(
+            q,
+            kv,
+            packed,
+            block_table,
+            positions,
+            active,
+            out_nc,
+            scale,
+            query_len,
+            False,
+            None,
+            True,
+            True,
+        )
+        torch.cuda.synchronize()
+        assert (out_nc[-2] == 2.5).all(), (
+            "clear_inactive=False must preserve inactive output"
+        )

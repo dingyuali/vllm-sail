@@ -23,7 +23,7 @@ import sys
 from vllm.platforms import current_platform
 
 from vllm_sail import envs
-from vllm_sail.models.step5.ops import score_pipeline
+from vllm_sail.models.step5.ops import dsa_native, score_pipeline
 from vllm_sail.patch.utils import patch
 from vllm_sail.step5_sparse_cases import profiled
 
@@ -83,8 +83,16 @@ def _wrap_decode_scores(module, original):
             and current_platform.is_device_capability(89)
         ):
             return original(
-                query, weights, mean, block_table, slots, seq_lens, capacity,
-                num_sms=num_sms, row_groups=row_groups, query_len=query_len,
+                query,
+                weights,
+                mean,
+                block_table,
+                slots,
+                seq_lens,
+                capacity,
+                num_sms=num_sms,
+                row_groups=row_groups,
+                query_len=query_len,
             )
         # PPU MODIFICATION: end
 
@@ -158,6 +166,8 @@ def _paged_baseline(original, *args, **kwargs):
 
         return paged_mqa_logits_sm90(*args, **kwargs)
     return original(*args, **kwargs)
+
+
 # PPU MODIFICATION: end
 
 
@@ -201,8 +211,11 @@ def install() -> None:
         return optimized(*args, **kwargs)
 
     patch(
-        _MODULE, _NAME, reason=_REASON,
-        affected_versions=_AFFECTED, remove_when=_REMOVE_WHEN,
+        _MODULE,
+        _NAME,
+        reason=_REASON,
+        affected_versions=_AFFECTED,
+        remove_when=_REMOVE_WHEN,
     )(paged_mqa_logits_sm90)
     # The consumer imports lazily inside __init__ and normally holds no copy.
     # If it already does, replace that too, or its instances keep calling
@@ -211,8 +224,11 @@ def install() -> None:
         loaded = sys.modules.get(consumer)
         if loaded is not None and getattr(loaded, _NAME, None) is original:
             patch(
-                consumer, _NAME, reason=_REASON,
-                affected_versions=_AFFECTED, remove_when=_REMOVE_WHEN,
+                consumer,
+                _NAME,
+                reason=_REASON,
+                affected_versions=_AFFECTED,
+                remove_when=_REMOVE_WHEN,
             )(paged_mqa_logits_sm90)
     # Only new targets are installed here. Logits/plan/prefill delegation stays
     # composed with the existing FP16/native wrappers, independent of order.
@@ -222,15 +238,30 @@ def install() -> None:
     adapter_module = importlib.import_module(adapter)
     impl = attention_module.Step5DSAAttentionImpl
     cls = adapter_module.Step5FlashInferSparse
+
     for target, name, replacement in (
-        (attention, "Step5DSAAttentionImpl.forward",
-         score_pipeline.wrap_layer_forward(impl.forward, current_platform)),
-        (adapter, "Step5FlashInferSparse.pack_summaries",
-         score_pipeline.wrap_layer_pack(cls.pack_summaries)),
+        (
+            attention,
+            "Step5DSAAttentionImpl.forward",
+            dsa_native.wrap_prefill_gate(
+                score_pipeline.wrap_layer_forward(impl.forward, current_platform),
+                attention_module,
+                current_platform,
+            ),
+        ),
+        (
+            adapter,
+            "Step5FlashInferSparse.pack_summaries",
+            score_pipeline.wrap_layer_pack(cls.pack_summaries),
+        ),
     ):
-        patch(target, name, reason=score_pipeline.LAYER_REASON,
-              affected_versions=_AFFECTED,
-              remove_when=score_pipeline.LAYER_REMOVE_WHEN)(replacement)
+        patch(
+            target,
+            name,
+            reason=score_pipeline.LAYER_REASON,
+            affected_versions=_AFFECTED,
+            remove_when=score_pipeline.LAYER_REMOVE_WHEN,
+        )(replacement)
     name = "decode_summary_scores"
     decode = getattr(module, name, None)
     if decode is not None:

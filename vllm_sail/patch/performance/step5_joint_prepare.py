@@ -13,6 +13,167 @@ from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
 
 
+def maybe_prepare_decode_verify(
+    owner,
+    positions,
+    hidden_states,
+    qkv,
+    qkzg,
+    slots,
+    key_cache,
+    value_cache,
+    attn_metadata,
+    speculative,
+    *,
+    fuse_prepare=False,
+):
+    """Fuse Step-5 DSA decode prepare + CSA update_verify into 1 HGGC launch."""
+    sparse = owner.sparse_attn
+    rows = qkv.shape[0]
+    if (
+        sparse is None
+        or not sparse.fuse_qkv_preparation
+        or not fuse_prepare
+        or speculative <= 0
+        or attn_metadata is None
+        or not envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV
+        or not current_platform.has_device_capability(89)
+        or not (0 < rows <= 1024)
+        or key_cache.dtype not in (torch.bfloat16, torch.uint8, torch.float8_e4m3fn)
+        or owner.num_kv_heads != 1
+        or owner.num_heads not in (8, 16)
+        or not owner.use_rope
+        or owner.rotary_dim != 64
+        or qkzg is None
+        or qkzg.stride(-1) != 1
+    ):
+        return None
+    if key_cache.dtype != torch.bfloat16 and owner.attn.kv_cache_dtype not in (
+        "fp8",
+        "fp8_e4m3",
+    ):
+        return None
+    n = getattr(attn_metadata, "num_actual_tokens", 0)
+    query_len = getattr(attn_metadata, "max_query_len", 0)
+    requests = getattr(attn_metadata, "num_actual_reqs", 0)
+    if not (
+        n == rows
+        and query_len > 0
+        and n == requests * query_len
+        and query_len <= speculative + 1
+    ):
+        return None
+
+    from vllm_sail.patch.performance.step5_dsa_prefill import verify_skip_enabled
+
+    if not verify_skip_enabled():
+        return None
+
+    impl = owner.attn.impl
+    summary_cache = getattr(impl, "summary_cache", None)
+    csa_ring = getattr(impl, "csa_ring", None)
+    if summary_cache is None or csa_ring is None:
+        return None
+
+    verify_slots = attn_metadata.slot_mapping[:n]
+    qstart_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
+    if qstart_cpu is not None:
+        if qstart_cpu.numel() < requests + 1:
+            return None
+        qstart_list = qstart_cpu[: requests + 1].tolist()
+        if any(qstart_list[i] != i * query_len for i in range(requests + 1)):
+            return None
+    query_start_loc = attn_metadata.query_start_loc[: requests + 1]
+    seq_lens = attn_metadata.seq_lens[:requests]
+    ring_base = csa_ring.metadata().base
+    mean = summary_cache.mean
+    ring = csa_ring.rows
+    ring_capacity = csa_ring.capacity
+
+    from vllm_sail.models.step5.ops.joint_qknorm_rope_cache import (
+        can_fused_joint_prepare_update,
+        joint_prepare_and_update_verify,
+    )
+
+    index_q, index_k, index_z, gate = owner.qkv_indexer_proj.split_indexer(qkzg)
+    rope = sparse.sparse_rotary_emb.cos_sin_cache
+    positions = positions.reshape(-1)
+    main = (
+        qkv,
+        owner.q_norm.weight,
+        owner.k_norm.weight,
+        owner.rotary_emb.cos_sin_cache,
+        slots,
+        key_cache,
+        value_cache,
+        owner.num_heads,
+        owner.num_kv_heads,
+        owner.rotary_dim,
+        owner.q_norm.variance_epsilon,
+        float(owner.zero_centered),
+        owner.attn._k_scale,
+        owner.attn._v_scale,
+    )
+    q_norm = owner.sparse_indexer_q_norm
+    k_norm = owner.sparse_indexer_k_norm
+    # Pre-check eligibility before running the sparse_indexer_w GEMM so
+    # ineligible/fallback paths never pay a redundant weight projection.
+    if not can_fused_joint_prepare_update(
+        index_q,
+        index_k,
+        None,
+        q_norm.weight,
+        k_norm.weight,
+        k_norm.bias,
+        rope,
+        positions,
+        owner.zero_centered,
+        main,
+        index_z,
+        verify_slots,
+        query_start_loc,
+        seq_lens,
+        ring_base,
+        mean,
+        ring,
+        ring_capacity,
+    ):
+        return None
+    weights, _ = owner.sparse_indexer_w(hidden_states)
+    heads = index_q.shape[1] // 256
+    if (
+        weights.ndim != 2
+        or weights.shape != (index_q.shape[0], heads)
+        or weights.device != index_q.device
+        or weights.dtype not in (torch.float32, torch.bfloat16)
+        or weights.stride(1) != 1
+    ):
+        return None
+    index_q, index_k, weights, q, k, v = joint_prepare_and_update_verify(
+        index_q,
+        index_k,
+        weights,
+        q_norm.weight,
+        k_norm.weight,
+        k_norm.bias,
+        rope,
+        positions,
+        q_norm.variance_epsilon,
+        owner.zero_centered,
+        sparse._indexer_native_rope,
+        main,
+        index_z,
+        verify_slots,
+        query_start_loc,
+        seq_lens,
+        ring_base,
+        mean,
+        ring,
+        ring_capacity,
+    )
+    return (q, k, v), (index_q, index_k, weights, index_z.view(-1, 1, 256), gate, True)
+
+
 def maybe_prepare_prefill(
     owner,
     positions,
@@ -132,7 +293,10 @@ def maybe_prepare_swa_fp8_prefill(
         or not envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV
         or not current_platform.has_device_capability(89)
         or qkv.shape[0] < 512
-        or (attn_metadata is not None and getattr(attn_metadata, "max_query_len", 5) <= 4)
+        or (
+            attn_metadata is not None
+            and getattr(attn_metadata, "max_query_len", 5) <= 4
+        )
         or not owner.use_rope
         or owner.rotary_dim != 192
         or owner.head_dim != 192
@@ -156,7 +320,10 @@ def maybe_prepare_swa_fp8_prefill(
     ):
         return None
 
-    from vllm_sail.models.step5.ops.sliding_qknorm_rope_cache import sliding_paired
+    from vllm_sail.models.step5.ops.sliding_qknorm_rope_cache import (
+        sliding_paired,
+        sliding_paired_launch_config,
+    )
     from vllm_sail.patch.performance.step5_qknorm_rope_cache import _supported
 
     if not _supported(
@@ -176,42 +343,19 @@ def maybe_prepare_swa_fp8_prefill(
         allow_fp8_cache=True,
     ):
         return None
-    def _safe_version(t):
-        try:
-            return t._version
-        except (AttributeError, RuntimeError):
-            return None
+    from vllm_sail.models.step5.ops.qknorm_rope_cache import cached_inv_scale
 
-    qv, kv, vv = _safe_version(q_scale), _safe_version(k_scale), _safe_version(v_scale)
-    if qv is not None and kv is not None and vv is not None:
-        inv_key = (id(q_scale), id(k_scale), id(v_scale), qv, kv, vv)
-        inv_cache = getattr(owner.attn, "_sail_inv_scales", None)
-        if (
-            inv_cache is None
-            or inv_cache[0] != inv_key
-            or inv_cache[1] is not q_scale
-            or inv_cache[2] is not k_scale
-            or inv_cache[3] is not v_scale
-        ):
-            inv_q = torch.reciprocal(q_scale)
-            inv_k = torch.reciprocal(k_scale)
-            inv_v = torch.reciprocal(v_scale)
-            owner.attn._sail_inv_scales = (
-                inv_key,
-                q_scale,
-                k_scale,
-                v_scale,
-                inv_q,
-                inv_k,
-                inv_v,
-            )
-        else:
-            _, _, _, _, inv_q, inv_k, inv_v = inv_cache
+    inv_q, ok_q = cached_inv_scale(q_scale)
+    inv_k, ok_k = cached_inv_scale(k_scale)
+    inv_v, ok_v = cached_inv_scale(v_scale)
+    if ok_q and ok_k and ok_v:
+        qs_arg, ks_arg, vs_arg, scale_is_inv = inv_q, inv_k, inv_v, True
     else:
-        inv_q = torch.reciprocal(q_scale)
-        inv_k = torch.reciprocal(k_scale)
-        inv_v = torch.reciprocal(v_scale)
+        qs_arg, ks_arg, vs_arg, scale_is_inv = q_scale, k_scale, v_scale, False
 
+    tile, num_warps, q_group = sliding_paired_launch_config(
+        qkv.shape[0], owner.num_heads
+    )
     return sliding_paired(
         qkv,
         owner.q_norm.weight,
@@ -227,13 +371,14 @@ def maybe_prepare_swa_fp8_prefill(
         owner.rotary_dim,
         owner.q_norm.variance_epsilon,
         float(owner.zero_centered),
-        tile=4,
-        k_scale=inv_k,
-        v_scale=inv_v,
-        q_scale=inv_q,
+        tile=tile,
+        k_scale=ks_arg,
+        v_scale=vs_arg,
+        q_scale=qs_arg,
         fp8_q=True,
-        num_warps=2,
-        scale_is_inv=True,
+        num_warps=num_warps,
+        scale_is_inv=scale_is_inv,
+        q_group=q_group,
     )
 
 
@@ -252,10 +397,7 @@ _forward = bind_body(_bodies.Step5Attention.forward, _model)
 def forward(self, positions, hidden_states):
     if current_platform.is_ppu() and (
         self.sparse_attn is not None
-        or (
-            self.fuse_swa_gate
-            and self.attn.kv_cache_dtype in ("fp8", "fp8_e4m3")
-        )
+        or (self.fuse_swa_gate and self.attn.kv_cache_dtype in ("fp8", "fp8_e4m3"))
     ):
         return _forward(self, positions, hidden_states)
     return _upstream_forward(self, positions, hidden_states)

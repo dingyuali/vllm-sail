@@ -4,5 +4,8 @@
 #include "step5_dsa/step4_dsa_radix_selector.cuh"
 #include "step5_dsa/step5_dsa_decode_fused_selector.cuh"
 #include "step5_dsa/step5_dsa_decode_score_native.cuh"
+#include "step5_dsa/step5_dsa_decode_score_select.cuh"
 #include "step5_dsa/step5_dsa_update_verify.cuh"
+#include "step5_dsa/step5_dsa_update_prefill.cuh"
+#include "step5_dsa/step5_dsa_joint_prepare_update.cuh"
 #include "step5_dsa/step5_dsa_prefill_score_native.cuh"

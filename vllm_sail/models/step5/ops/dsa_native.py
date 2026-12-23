@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import logging
 import math
 import sys
@@ -17,6 +19,112 @@ _SUBMISSIONS = Counter()
 _ROUTE_LOGGED = set()
 logger = logging.getLogger(__name__)
 _INT_MAX = 2147483647
+_PREFILL_GATE = contextvars.ContextVar("step5_prefill_gate", default=None)
+
+
+def wrap_prefill_gate(original, attention_module, platform):
+    """Pass prefill ``dsa_gate`` into NativePrefill / NativeFP8Prefill for fused gating."""
+
+    @functools.wraps(original, updated=())
+    def forward(
+        self,
+        layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        attn_metadata,
+        output=None,
+        output_scale=None,
+        output_block_scale=None,
+        dsa_proxy_query=None,
+        dsa_proxy_key=None,
+        dsa_proxy_weights=None,
+        dsa_proxy_z=None,
+        dsa_summary_updated=False,
+        defer_inactive_clear=False,
+        dsa_gate=None,
+    ):
+        from vllm_sail import envs
+
+        if (
+            dsa_gate is not None
+            and attn_metadata is not None
+            and output_scale is None
+            and output_block_scale is None
+            and kv_cache.ndim >= 2
+            and kv_cache.shape[1] == 1
+            and platform.is_ppu()
+            and (
+                envs.VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND == "native"
+                or (
+                    not envs.is_set("VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND")
+                    and envs.VLLM_SAIL_STEP5_DSA_PREFILL_PPU
+                )
+            )
+        ):
+            n = attn_metadata.num_actual_tokens
+            query_len = attn_metadata.max_query_len
+            is_decode = n == attn_metadata.num_actual_reqs * query_len and (
+                query_len <= self.num_speculative_tokens + 1
+            )
+            if (
+                n
+                and not is_decode
+                and not (dsa_summary_updated or defer_inactive_clear)
+            ):
+                gate_box = [dsa_gate[:n], False]
+                token = _PREFILL_GATE.set(gate_box)
+                try:
+                    result = original(
+                        self,
+                        layer,
+                        query,
+                        key,
+                        value,
+                        kv_cache,
+                        attn_metadata,
+                        output=output,
+                        output_scale=output_scale,
+                        output_block_scale=output_block_scale,
+                        dsa_proxy_query=dsa_proxy_query,
+                        dsa_proxy_key=dsa_proxy_key,
+                        dsa_proxy_weights=dsa_proxy_weights,
+                        dsa_proxy_z=dsa_proxy_z,
+                        dsa_summary_updated=dsa_summary_updated,
+                        defer_inactive_clear=defer_inactive_clear,
+                        dsa_gate=None,
+                    )
+                finally:
+                    _PREFILL_GATE.reset(token)
+                if not gate_box[1]:
+                    gated = attention_module.headwise_sigmoid_gate(
+                        result[:n].flatten(1), dsa_gate[:n]
+                    )
+                    if gated.data_ptr() != result[:n].data_ptr():
+                        result[:n].copy_(gated.view_as(result[:n]))
+                return result
+        return original(
+            self,
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output=output,
+            output_scale=output_scale,
+            output_block_scale=output_block_scale,
+            dsa_proxy_query=dsa_proxy_query,
+            dsa_proxy_key=dsa_proxy_key,
+            dsa_proxy_weights=dsa_proxy_weights,
+            dsa_proxy_z=dsa_proxy_z,
+            dsa_summary_updated=dsa_summary_updated,
+            defer_inactive_clear=defer_inactive_clear,
+            dsa_gate=dsa_gate,
+        )
+
+    return forward
 
 
 def compiled_op(kind):
@@ -249,6 +357,19 @@ def candidate_reason(shape, dtype, device, block, width, scale):
     return "missing_op" if compiled_op(kind) is None else None
 
 
+def _op_supports_fp8_scales(op) -> bool:
+    if op is None:
+        return False
+    schema = getattr(op, "_schema", None)
+    if schema is None:
+        default_overload = getattr(op, "default", None)
+        schema = getattr(default_overload, "_schema", None)
+    if schema is None:
+        return False
+    names = {arg.name for arg in schema.arguments}
+    return "k_scale" in names and "v_scale" in names
+
+
 def plan_reason(metadata, n, lengths, layout, positions, slots, scale):
     starts = metadata.query_start_loc_cpu[: metadata.num_actual_reqs + 1].tolist()
     if (
@@ -265,7 +386,14 @@ def plan_reason(metadata, n, lengths, layout, positions, slots, scale):
         from vllm_sail import envs
 
         if not envs.VLLM_SAIL_STEP5_DSA_PREFILL_FP8:
-            return "layout"
+            dev = metadata.slot_mapping.device
+            dev_reason = device_reason(dev, prefill=True)
+            if dev_reason is not None:
+                return dev_reason
+            if prefill_op_kind(dev) != "prefill" or not _op_supports_fp8_scales(
+                compiled_op("prefill")
+            ):
+                return "layout"
     if any(
         not b - a <= int(seq) <= _INT_MAX - 8
         for a, b, seq in zip(starts, starts[1:], lengths, strict=False)
@@ -488,6 +616,10 @@ def prefill_reason(
     width=None,
     allow_fp8_cache=False,
     allow_wide_blocks=False,
+    k_scale=None,
+    v_scale=None,
+    require_fp8_scales=False,
+    gate=None,
 ):
     reason = common_reason(
         q,
@@ -504,6 +636,24 @@ def prefill_reason(
     )
     if reason:
         return reason
+    if gate is not None:
+        reason = _tensor_reason(
+            gate, q, torch.bfloat16, 2, "gate"
+        ) or _tensor_capacity_reason(gate, "gate")
+        if reason:
+            return reason
+        if gate.shape != (q.shape[0], q.shape[1]):
+            return "gate_shape"
+        if torch._C._overlaps(out, gate):
+            return "output_alias"
+    if require_fp8_scales and getattr(cache, "dtype", None) in _fp8_cache_dtypes():
+        if not (
+            _valid_fp8_decode_scale(k_scale, q.device)
+            and _valid_fp8_decode_scale(v_scale, q.device)
+        ):
+            return "fp8_kv_scale"
+        if torch._C._overlaps(out, k_scale) or torch._C._overlaps(out, v_scale):
+            return "output_alias"
     if (
         cache.shape[1] != 1
         or q.stride(1) != 192
@@ -545,6 +695,7 @@ def _valid_fp8_decode_scale(scale, device):
         isinstance(scale, torch.Tensor)
         and scale.is_cuda
         and scale.device == device
+        and scale.layout == torch.strided
         and scale.dtype == torch.float32
         and scale.numel() == 1
     )
@@ -673,6 +824,9 @@ class NativePrefill:
         self._batch = None
         self._finished = False
         self._tile_cache = None
+        self._kv_scales = None
+        self._gate = None
+        self._gate_applied = False
 
     def page_metadata(self, *args, **kwargs):
         return None
@@ -682,6 +836,9 @@ class NativePrefill:
         self._batch = None
         self._next_start = 0
         self._finished = False
+        self._kv_scales = None
+        self._gate = None
+        self._gate_applied = False
 
     def _tile_tables(self, starts, n, group_rows, chunks, device):
         """Layer-invariant tile bounds, built and uploaded once per step.
@@ -719,16 +876,17 @@ class NativePrefill:
         """
         self.positions = positions.reshape(-1).to(torch.int64).contiguous()
 
-    def bind(self, query, cache, table, starts, output, k_scale, v_scale):
+    def bind(self, query, cache, table, starts, output, k_scale, v_scale, *, gate=None):
         if self._bound is not None:
             raise RuntimeError("native prefill cannot be bound twice")
+        self._gate = None
+        self._gate_applied = False
         reason = device_reason(query.device, prefill=True)
         if reason is not None:
             return reason
-        if (
-            compiled_op(prefill_dispatch_kind(query.device, self.dispatches_fp8))
-            is None
-        ):
+        op_kind = prefill_dispatch_kind(query.device, self.dispatches_fp8)
+        op = compiled_op(op_kind)
+        if op is None:
             return "missing_op"
         n = self.query_shape[0]
         if (
@@ -754,9 +912,23 @@ class NativePrefill:
         owners = getattr(self, "owners", None)
         if owners is None:
             return "owners"
-        fp8_kw = (
-            {"allow_fp8_cache": True} if getattr(self, "dispatches_fp8", False) else {}
+        allow_fp8 = bool(
+            getattr(self, "dispatches_fp8", False)
+            or (op_kind == "prefill" and _op_supports_fp8_scales(op))
         )
+        fp8_cache = getattr(cache, "dtype", None) in _fp8_cache_dtypes()
+        if fp8_cache and not getattr(self, "dispatches_fp8", False):
+            if not allow_fp8:
+                return "cache_dtype"
+            # BF16 prefill reads device k_scale/v_scale pointers directly
+            # without host-device sync (matching decode's tensor-only contract);
+            # positive finite values are guaranteed by the caller.
+            if not (
+                _valid_fp8_decode_scale(k_scale, query.device)
+                and _valid_fp8_decode_scale(v_scale, query.device)
+            ):
+                return "fp8_kv_scale"
+        fp8_kw = {"allow_fp8_cache": True} if allow_fp8 else {}
         reason = common_reason(
             query,
             cache,
@@ -790,6 +962,15 @@ class NativePrefill:
         all_tiles, chunk_tiles = self._tile_tables(
             starts, n, group_rows, chunks, query.device
         )
+        prefill_scale_kw = (
+            {
+                "k_scale": k_scale,
+                "v_scale": v_scale,
+                "require_fp8_scales": True,
+            }
+            if fp8_cache and not getattr(self, "dispatches_fp8", False)
+            else {}
+        )
         reason = prefill_reason(
             query,
             cache,
@@ -805,6 +986,7 @@ class NativePrefill:
             width=self.region_count,
             allow_wide_blocks=self.dispatches_fp8,
             **fp8_kw,
+            **prefill_scale_kw,
         )
         if reason:
             return reason
@@ -821,6 +1003,22 @@ class NativePrefill:
         self._batch = batch
         self._next_start = 0
         self._finished = False
+        self._kv_scales = (
+            (k_scale, v_scale)
+            if fp8_cache and not getattr(self, "dispatches_fp8", False)
+            else None
+        )
+        if (
+            gate is not None
+            and not getattr(self, "dispatches_fp8", False)
+            and op_kind == "prefill"
+            and _op_supports_gate(op)
+            and _tensor_reason(gate, query, torch.bfloat16, 2, "gate") is None
+            and _tensor_capacity_reason(gate, "gate") is None
+            and gate.shape == (n, query.shape[1])
+            and not _same_storage_or_overlaps(output[:n], gate)
+        ):
+            self._gate = gate
         return None
 
     @staticmethod
@@ -863,11 +1061,11 @@ class NativePrefill:
                 )
             ):
                 raise ValueError("native chunk inputs do not belong to the bound batch")
-            fp8_kw = (
-                {"allow_fp8_cache": True}
-                if getattr(self, "dispatches_fp8", False)
-                else {}
+            kv_scales = getattr(self, "_kv_scales", None)
+            allow_fp8 = bool(
+                getattr(self, "dispatches_fp8", False) or kv_scales is not None
             )
+            fp8_kw = {"allow_fp8_cache": True} if allow_fp8 else {}
             reason = common_reason(
                 query,
                 cache,
@@ -885,6 +1083,21 @@ class NativePrefill:
             selected[start:end].copy_(regions)
             self._next_start = end
             return
+        kv_scales = getattr(self, "_kv_scales", None)
+        gate = getattr(self, "_gate", None)
+        gate_chunk = gate[start:end] if gate is not None else None
+        fp8_kw = (
+            {
+                "allow_fp8_cache": True,
+                "k_scale": kv_scales[0],
+                "v_scale": kv_scales[1],
+                "require_fp8_scales": True,
+            }
+            if kv_scales is not None
+            else {}
+        )
+        if gate_chunk is not None:
+            fp8_kw["gate"] = gate_chunk
         reason = prefill_reason(
             query,
             cache,
@@ -897,12 +1110,20 @@ class NativePrefill:
             logical,
             self.scale,
             self.query_tile,
+            **fp8_kw,
         )
         if reason:
             raise ValueError("native launch contract failed: " + reason)
         op = compiled_op(prefill_op_kind(query.device))
         if op is None:
             raise RuntimeError("native op became unavailable after binding")
+        extra_kw = (
+            {"k_scale": kv_scales[0], "v_scale": kv_scales[1]}
+            if kv_scales is not None
+            else {}
+        )
+        if gate_chunk is not None:
+            extra_kw["gate"] = gate_chunk
         _submit_attention(
             op,
             prefill_op_kind(query.device),
@@ -917,9 +1138,12 @@ class NativePrefill:
             logical,
             self.scale,
             self.query_tile,
+            **extra_kw,
         )
         record_submission("prefill")
         self._next_start = end
+        if gate_chunk is not None and end == self.query_shape[0]:
+            self._gate_applied = True
 
     def finish(self, query, cache, out):
         if (
@@ -944,11 +1168,24 @@ class NativePrefill:
                     "native finish inputs do not belong to the bound batch"
                 )
             logical = self._bound[2]
-            fp8_kw = (
-                {"allow_fp8_cache": True}
+            kv_scales = getattr(self, "_kv_scales", None)
+            gate = (
+                None
                 if getattr(self, "dispatches_fp8", False)
-                else {}
+                else getattr(self, "_gate", None)
             )
+            allow_fp8 = bool(
+                getattr(self, "dispatches_fp8", False) or kv_scales is not None
+            )
+            fp8_kw = {"allow_fp8_cache": True} if allow_fp8 else {}
+            if kv_scales is not None:
+                fp8_kw.update(
+                    k_scale=kv_scales[0],
+                    v_scale=kv_scales[1],
+                    require_fp8_scales=True,
+                )
+            if gate is not None:
+                fp8_kw["gate"] = gate
             reason = prefill_reason(
                 query,
                 cache,
@@ -980,7 +1217,16 @@ class NativePrefill:
     def _submit_batched(
         self, op, query, cache, regions, table, owners, tiles, out, logical
     ):
-        return _submit_attention(
+        kv_scales = getattr(self, "_kv_scales", None)
+        gate = getattr(self, "_gate", None)
+        extra_kw = (
+            {"k_scale": kv_scales[0], "v_scale": kv_scales[1]}
+            if kv_scales is not None
+            else {}
+        )
+        if gate is not None:
+            extra_kw["gate"] = gate
+        result = _submit_attention(
             op,
             prefill_op_kind(query.device),
             query,
@@ -994,7 +1240,11 @@ class NativePrefill:
             logical,
             self.scale,
             self.query_tile,
+            **extra_kw,
         )
+        if gate is not None:
+            self._gate_applied = True
+        return result
 
 
 def _tensor_version(tensor):
@@ -1038,6 +1288,26 @@ def _resolve_fp8_kv_scale(scale):
     return value
 
 
+def _same_storage_or_overlaps(a, b) -> bool:
+    if hasattr(a, "untyped_storage") and hasattr(b, "untyped_storage"):
+        try:
+            if a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr():
+                return True
+        except Exception:
+            pass
+    if hasattr(getattr(torch, "_C", None), "_overlaps"):
+        return bool(torch._C._overlaps(a, b))
+    return a.data_ptr() == b.data_ptr()
+
+
+def _op_supports_gate(op) -> bool:
+    schema = getattr(op, "_schema", None)
+    if schema is None:
+        default_overload = getattr(op, "default", None)
+        schema = getattr(default_overload, "_schema", None)
+    return schema is not None and any(arg.name == "gate" for arg in schema.arguments)
+
+
 def fp8_prefill_request(
     query,
     cache,
@@ -1050,20 +1320,22 @@ def fp8_prefill_request(
     *,
     k_scale=1.0,
     v_scale=1.0,
+    gate=None,
 ):
     """Run FP8 prefill for one request, reading paged FP8 KV directly when eligible."""
     from vllm_sail import _custom_ops
 
-    # Short queries benefit from avoiding the full KV gather. At up to 64K
-    # history, 128 rows also enable Q4 reuse in the contiguous attention path.
-    # Use gather for more rows when its staging cost can be amortized.
+    # Short queries benefit from avoiding the full KV gather; at up to 64K
+    # history (width <= 513), 128 rows also use direct paged Q4 reuse faster
+    # than gather+dense across tested block sizes (64/128/192/640). Use gather
+    # for more rows when its staging cost can be amortized.
     width = regions.shape[1] if regions.ndim == 2 else 0
     if kv_len >= 131072 and width <= 513:
         max_paged_rows = 512
     elif kv_len > 65536:
         max_paged_rows = 128
     elif kv_len >= 57344 and width <= 513:
-        max_paged_rows = 128 if width <= 257 else 127
+        max_paged_rows = 128
     elif kv_len >= 16384:
         max_paged_rows = 32
     elif kv_len >= 8192:
@@ -1071,18 +1343,18 @@ def fp8_prefill_request(
     else:
         max_paged_rows = 8
     block = cache.shape[2] if cache.ndim == 4 else 0
-    if (
-        cache.dtype in _fp8_cache_dtypes()
-        and query.shape[0] <= max_paged_rows
-        and cache.ndim == 4
+    fp8_cache = cache.dtype in _fp8_cache_dtypes()
+    paged_align = 16 if fp8_cache else 8
+    paged_geom_ok = (
+        cache.ndim == 4
         and cache.shape[1] == 1
         and block >= 8
         and ((block & (block - 1)) == 0 or block % 64 == 0)
         and cache.shape[3] == 384
         and cache.stride(3) == 1
-        and cache.stride(0) % 16 == 0
-        and cache.stride(1) % 16 == 0
-        and cache.stride(2) % 16 == 0
+        and cache.stride(0) % paged_align == 0
+        and cache.stride(1) % paged_align == 0
+        and cache.stride(2) % paged_align == 0
         and cache.data_ptr() % 16 == 0
         and pages.ndim == 1
         and pages.dtype == torch.int32
@@ -1090,11 +1362,13 @@ def fp8_prefill_request(
         and regions.dtype in (torch.int32, torch.int64)
         and width <= 1024
         and regions.stride(1) == 1
-    ):
+    )
+    if fp8_cache and query.shape[0] <= max_paged_rows and paged_geom_ok:
         paged_op = _custom_ops.step5_dsa_fp8_prefill_paged_op()
         if block & (block - 1):
             paged_op = getattr(paged_op, "wide", None)
-        if paged_op is not None:
+        if paged_op is not None and (gate is None or _op_supports_gate(paged_op)):
+            gate_args = (gate,) if gate is not None else ()
             return paged_op(
                 query,
                 cache,
@@ -1108,6 +1382,29 @@ def fp8_prefill_request(
                 k_scale,
                 v_scale,
                 out,
+                *gate_args,
+            )
+
+    if (fp8_cache or cache.dtype == torch.bfloat16) and paged_geom_ok:
+        from_paged_op = _custom_ops.step5_dsa_fp8_prefill_from_paged_op()
+        if from_paged_op is not None and (
+            gate is None or _op_supports_gate(from_paged_op)
+        ):
+            gate_args = (gate,) if gate is not None else ()
+            return from_paged_op(
+                query,
+                cache,
+                pages,
+                regions.unsqueeze(1),
+                positions,
+                8,
+                kv_len,
+                scale,
+                1.0,
+                k_scale,
+                v_scale,
+                out,
+                *gate_args,
             )
 
     from .fp8_prefill_inputs import prepare_fp8_prefill_inputs
@@ -1115,7 +1412,12 @@ def fp8_prefill_request(
     op = _custom_ops.step5_dsa_fp8_prefill_op()
     if op is None:
         raise RuntimeError("Step5 FP8 prefill requires rebuilt SAIL kernels")
+    if gate is not None and not _op_supports_gate(op):
+        raise ValueError(
+            "Step5 FP8 prefill op does not support fused gate; rebuild SAIL kernels"
+        )
     key, value, slots = prepare_fp8_prefill_inputs(cache, pages, regions, kv_len)
+    gate_args = (gate,) if gate is not None else ()
     return op(
         query,
         key,
@@ -1129,6 +1431,7 @@ def fp8_prefill_request(
         k_scale,
         v_scale,
         out,
+        *gate_args,
     )
 
 
@@ -1137,7 +1440,14 @@ class NativeFP8Prefill(NativePrefill):
 
     dispatches_fp8 = True
 
-    def bind(self, query, cache, table, starts, output, k_scale, v_scale):
+    def release(self):
+        self._gate = None
+        self._gate_applied = False
+        super().release()
+
+    def bind(self, query, cache, table, starts, output, k_scale, v_scale, *, gate=None):
+        self._gate = None
+        self._gate_applied = False
         if not output.is_contiguous():
             return "fp8_prefill_output"
         fp8_cache = getattr(cache, "dtype", None) in _fp8_cache_dtypes()
@@ -1157,6 +1467,21 @@ class NativeFP8Prefill(NativePrefill):
             self._request_starts = tuple(starts)
             self._k_scale = k_val
             self._v_scale = v_val
+            op = compiled_op(prefill_dispatch_kind(query.device, True))
+            if (
+                gate is not None
+                and op is not None
+                and _op_supports_gate(op)
+                and gate.is_cuda
+                and gate.device == query.device
+                and gate.dtype == torch.bfloat16
+                and gate.ndim == 2
+                and gate.shape == (query.shape[0], query.shape[1])
+                and gate.stride(0) >= 0
+                and gate.stride(1) >= 0
+                and not _same_storage_or_overlaps(output, gate)
+            ):
+                self._gate = gate
         return reason
 
     def _submit_batched(
@@ -1165,17 +1490,19 @@ class NativeFP8Prefill(NativePrefill):
         starts = self._request_starts
         k_scale = getattr(self, "_k_scale", 1.0)
         v_scale = getattr(self, "_v_scale", 1.0)
+        gate = getattr(self, "_gate", None)
         for request, (start, end) in enumerate(
             zip(starts[:-1], starts[1:], strict=True)
         ):
             if start == end:
                 continue
             kv_len = max(self.host_positions[start:end]) + 1
-            scale_kw = (
-                {"k_scale": k_scale, "v_scale": v_scale}
-                if (k_scale != 1.0 or v_scale != 1.0)
-                else {}
-            )
+            extra_kw = {}
+            if k_scale != 1.0 or v_scale != 1.0:
+                extra_kw["k_scale"] = k_scale
+                extra_kw["v_scale"] = v_scale
+            if gate is not None:
+                extra_kw["gate"] = gate[start:end]
             fp8_prefill_request(
                 query[start:end],
                 cache,
@@ -1185,8 +1512,10 @@ class NativeFP8Prefill(NativePrefill):
                 kv_len,
                 self.scale,
                 out[start:end],
-                **scale_kw,
+                **extra_kw,
             )
+        if gate is not None:
+            self._gate_applied = True
 
 
 def wrap_decode(original, backend, platform):

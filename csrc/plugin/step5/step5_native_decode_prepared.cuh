@@ -5,19 +5,23 @@ constexpr int kStreamSplits = 7;
 
 enum class RegionLayout { Prepared, Compact, Paged };
 
-template <RegionLayout Layout>
+template <RegionLayout Layout, int Splits = kStreamSplits>
 __global__ __launch_bounds__(128) void stream_attention(Decode p) {
 #if __HGGC_ARCH__ >= 150
   constexpr int Heads = 16, Halves = 2, Warps = 4, TG = 2, NT = 1;
   const int warp = __builtin_ppu_to_uniform_b32(threadIdx.x / 32);
   const int work = blockIdx.x * Warps + warp;
   const int rows = Layout == RegionLayout::Prepared ? p.rows : 64;
+  if (work >= rows * Splits) return;
   const int row = work % rows, split = work / rows;
+  if constexpr (Splits == 1) {
+    if (!p.active[row] && !p.clear_inactive) return;
+  }
   const int pos = checked_position(p.positions[row]);
   const int live = p.active[row] && pos >= 0 ? min(p.slots, pos / 8 + 1) : 0;
   const int tiles = (live + TG - 1) / TG;
-  const int begin = (split * tiles / kStreamSplits) * TG;
-  const int end = min(live, ((split + 1) * tiles / kStreamSplits) * TG);
+  const int begin = (split * tiles / Splits) * TG;
+  const int end = min(live, ((split + 1) * tiles / Splits) * TG);
   const int width = end - begin;
   const int lane = threadIdx.x & 31, t0 = lane & 3, lr = lane & 7, lu = lane >> 3;
   const int head = lane >> 2, a_col = 8 * (lu >> 1), b_col = 8 * (lu & 1);
@@ -227,8 +231,29 @@ __global__ __launch_bounds__(128) void stream_attention(Decode p) {
       copy_plane.template operator()<false>(stage);
     }
   }
+  if constexpr (Splits == 1) {
+    const float norm0 = head_sum(denom[0]);
+    const float norm1 = head_sum(denom[1]);
+    const float inv0 = norm0 > 0.f ? 1.f / norm0 : 0.f;
+    const float inv1 = norm1 > 0.f ? 1.f / norm1 : 0.f;
+    const float g0 = p.gate_value(row, head);
+    const float g1 = p.gate_value(row, 8 + head);
+#pragma unroll
+    for (int d = 0; d < kHeadMmaTiles; ++d) {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const float* v = &output[d].x[half * 4];
+        const int dim = d * 16 + half * 8 + 2 * (lane & 3);
+        auto* dst = p.out + int64_t(row) * p.os + head * p.oh + dim;
+        *reinterpret_cast<__ppu_bfloat162*>(dst) = p.output_pair(v[0] * inv0, v[1] * inv0, g0);
+        *reinterpret_cast<__ppu_bfloat162*>(dst + 8 * p.oh) =
+            p.output_pair(v[2] * inv1, v[3] * inv1, g1);
+      }
+    }
+    return;
+  }
   // Store MMA fragments as contiguous float4s for the merge kernel.
-  const int row_split = row * kStreamSplits + split;
+  const int row_split = row * Splits + split;
 #pragma unroll
   for (int part = 0; part < Halves; ++part) {
     const float norm = head_sum(denom[part]);
@@ -240,7 +265,7 @@ __global__ __launch_bounds__(128) void stream_attention(Decode p) {
   }
 #pragma unroll
   for (int d = 0; d < kHeadMmaTiles; ++d) {
-    const int tile = (row * kHeadMmaTiles + d) * kStreamSplits + split;
+    const int tile = (row * kHeadMmaTiles + d) * Splits + split;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
       const float* v = &output[d].x[half * 4];
@@ -402,6 +427,28 @@ inline bool can_prepare(const Decode& p, int64_t query_len) {
          (last >> 6) <= UINT32_MAX;
 }
 
+inline bool can_prepare_fp8(const Decode& p, int64_t query_len) {
+  const auto& kv = p.kv;
+  const int64_t last =
+      (kv.page_count - 1) * kv.block_stride + (8 * kv.regions_per_page - 1) * kv.token_stride;
+  return p.heads == 16 && p.groups == 1 && query_len >= 1 && p.rows >= 32 && p.rows <= 512 &&
+         p.rows % 2 == 0 && p.slots >= 128 && p.slots <= 513 && kv.token_stride == 2 * kHeadDim &&
+         kv.block_stride % 64 == 0 &&
+         kv.block_stride >= int64_t(8) * kv.regions_per_page * kv.token_stride &&
+         (last >> 6) <= UINT32_MAX;
+}
+
+inline bool can_prepare_bf16(const Decode& p, int64_t query_len) {
+  const auto& kv = p.kv;
+  const int64_t last =
+      (kv.page_count - 1) * kv.block_stride + (8 * kv.regions_per_page - 1) * kv.token_stride;
+  return p.heads == 16 && p.groups == 1 && query_len >= 1 && p.rows >= 32 && p.rows <= 256 &&
+         p.rows % 2 == 0 && p.slots >= 128 && p.slots <= 513 && kv.token_stride == 2 * kHeadDim &&
+         kv.block_stride % 64 == 0 &&
+         kv.block_stride >= int64_t(8) * kv.regions_per_page * kv.token_stride &&
+         (last >> 6) <= UINT32_MAX;
+}
+
 inline bool can_stream_compact(const Decode& p) {
   const auto& kv = p.kv;
   const int64_t stride = int64_t(8) * kv.regions_per_page * (2 * kHeadDim);
@@ -411,12 +458,28 @@ inline bool can_stream_compact(const Decode& p) {
 template <RegionLayout Layout>
 inline void launch_stream(Decode p, const at::TensorOptions& options, hggcStream_t stream,
                           bool preprepared = false) {
-  const int partial_rows = p.rows * p.heads * kStreamSplits;
-  auto partial = at::empty({partial_rows, kHeadDim}, options);
-  auto stats = at::empty({partial_rows, 2}, options);
-  p.partial = partial.data_ptr<float>();
-  p.partial_lse = stats.data_ptr<float>();
-  p.splits = kStreamSplits;
+  // 72 KB SMEM/CTA (4 warps) fits 2 CTAs/SM = 312 warps/wave on 39-SM M890P.
+  // Align Splits to 1 wave (<= 312 warps) and use Splits=1 direct writeback
+  // above M=156 to eliminate partial buffers and merge_attention_fragments.
+  const int splits = Layout != RegionLayout::Prepared
+                         ? kStreamSplits
+                         : (p.rows <= 32    ? 7
+                            : p.rows <= 64  ? 4
+                            : p.rows <= 96  ? 3
+                            : p.rows <= 156 ? 2
+                                            : 1);
+  at::Tensor partial, stats;
+  if (splits > 1) {
+    const int partial_rows = p.rows * p.heads * splits;
+    partial = at::empty({partial_rows, kHeadDim}, options);
+    stats = at::empty({partial_rows, 2}, options);
+    p.partial = partial.data_ptr<float>();
+    p.partial_lse = stats.data_ptr<float>();
+  } else {
+    p.partial = nullptr;
+    p.partial_lse = nullptr;
+  }
+  p.splits = splits;
   at::Tensor plan;
   if constexpr (Layout == RegionLayout::Prepared) {
     if (!preprepared) {
@@ -427,7 +490,33 @@ inline void launch_stream(Decode p, const at::TensorOptions& options, hggcStream
       p.rs = p.slots;
     }
   }
-  stream_attention<Layout><<<p.rows * kStreamSplits / 4, 128, 0, stream>>>(p);
-  merge_attention_fragments<<<p.rows*(kHeadMmaTiles / kMergeWarps), 32 * kMergeWarps, 0, stream>>>(
-      p);
+  const int grid = (p.rows * splits + 3) / 4;
+  const int merge_grid = p.rows * (kHeadMmaTiles / kMergeWarps);
+  if constexpr (Layout == RegionLayout::Prepared) {
+    switch (splits) {
+      case 1:
+        stream_attention<Layout, 1><<<grid, 128, 0, stream>>>(p);
+        break;
+      case 2:
+        stream_attention<Layout, 2><<<grid, 128, 0, stream>>>(p);
+        merge_attention_fragments<2><<<merge_grid, 32 * kMergeWarps, 0, stream>>>(p);
+        break;
+      case 3:
+        stream_attention<Layout, 3><<<grid, 128, 0, stream>>>(p);
+        merge_attention_fragments<3><<<merge_grid, 32 * kMergeWarps, 0, stream>>>(p);
+        break;
+      case 4:
+        stream_attention<Layout, 4><<<grid, 128, 0, stream>>>(p);
+        merge_attention_fragments<4><<<merge_grid, 32 * kMergeWarps, 0, stream>>>(p);
+        break;
+      case 7:
+      default:
+        stream_attention<Layout, 7><<<grid, 128, 0, stream>>>(p);
+        merge_attention_fragments<7><<<merge_grid, 32 * kMergeWarps, 0, stream>>>(p);
+        break;
+    }
+  } else {
+    stream_attention<Layout, kStreamSplits><<<grid, 128, 0, stream>>>(p);
+    merge_attention_fragments<kStreamSplits><<<merge_grid, 32 * kMergeWarps, 0, stream>>>(p);
+  }
 }

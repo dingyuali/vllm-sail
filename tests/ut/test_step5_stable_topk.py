@@ -48,3 +48,40 @@ def test_decode_fused_select_dispatch(
         )
         is expected
     )
+
+
+@pytest.mark.parametrize(
+    (
+        "rows",
+        "regions",
+        "k",
+        "paged_prefill",
+        "fused_sort",
+        "is_sm89",
+        "threads",
+        "expected",
+    ),
+    [
+        (4096, 8192, 512, None, True, True, 0, True),
+        (3072, 16384, 512, None, True, True, 0, True),
+        (1, 516, 512, None, True, True, 0, True),
+        (4096, 512, 512, None, True, True, 0, False),
+        (4096, 16388, 512, None, True, True, 0, False),
+        (4096, 8194, 512, None, True, True, 0, False),
+        (4096, 8192, 511, None, True, True, 0, False),
+        (4096, 8192, 512, object(), True, True, 0, False),
+        (4096, 8192, 512, None, False, True, 0, False),
+        (4096, 8192, 512, None, True, False, 0, False),
+        (4096, 8192, 512, None, True, True, 256, False),
+        (4096, 8192, 512, None, True, True, 1024, False),
+    ],
+)
+def test_prefill_fused_select_dispatch(
+    rows, regions, k, paged_prefill, fused_sort, is_sm89, threads, expected
+):
+    assert (
+        selector_v2._use_prefill_fused_select(
+            rows, regions, k, paged_prefill, fused_sort, is_sm89, threads
+        )
+        is expected
+    )

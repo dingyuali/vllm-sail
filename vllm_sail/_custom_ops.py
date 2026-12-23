@@ -104,10 +104,42 @@ def step5_dsa_native_prefill(
     logical_regions,
     scale,
     query_tile=0,
+    k_scale=None,
+    v_scale=None,
+    gate=None,
 ) -> None:
-    """Explicit API: bad metadata or a missing op raises; no implicit JIT/fallback."""
+    """Explicit API: bad metadata or a missing op raises; no implicit JIT/fallback.
+
+    When ``cache`` uses an FP8 dtype (``float8_e4m3fn`` or ``uint8``),
+    ``k_scale`` and ``v_scale`` must be 1-element strided ``float32`` CUDA
+    tensors on ``query.device``; positive finite values are guaranteed by the
+    caller to avoid per-layer device-to-host syncs. On sm89, the FP8 KV path
+    prescales ``query`` per head by a power of two and runs FP16 MMA with FP32
+    accumulation, so channels within a head that are many orders of magnitude
+    smaller than that head's peak value (beyond FP16's dynamic range) may
+    underflow to zero. When ``gate`` is provided, it must be a 2D BF16 CUDA
+    tensor ``[rows, heads]`` on ``query.device`` and is fused into the epilogue.
+    """
     from vllm_sail.models.step5.ops import dsa_native
 
+    fp8_cache = getattr(cache, "dtype", None) in dsa_native._fp8_cache_dtypes()
+    op_kind = None
+    op = None
+    allow_fp8 = False
+    if fp8_cache or gate is not None:
+        dev_reason = dsa_native.device_reason(query.device, prefill=True)
+        if dev_reason is not None:
+            raise ValueError("native prefill unsupported: " + dev_reason)
+        op_kind = dsa_native.prefill_op_kind(query.device)
+        op = dsa_native.compiled_op(op_kind)
+        if op is None:
+            raise RuntimeError("native prefill precompiled op is unavailable")
+        if fp8_cache:
+            allow_fp8 = op_kind == "prefill" and dsa_native._op_supports_fp8_scales(op)
+        if gate is not None and not (
+            op_kind == "prefill" and dsa_native._op_supports_gate(op)
+        ):
+            raise ValueError("native prefill unsupported: prefill_gate")
     reason = dsa_native.prefill_reason(
         query,
         cache,
@@ -120,12 +152,24 @@ def step5_dsa_native_prefill(
         logical_regions,
         scale,
         query_tile,
+        allow_fp8_cache=allow_fp8,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        require_fp8_scales=fp8_cache,
+        gate=gate,
     )
     if reason is not None:
         raise ValueError("native prefill unsupported: " + reason)
-    op = dsa_native.compiled_op(dsa_native.prefill_op_kind(query.device))
+    if op is None:
+        op = dsa_native.compiled_op(op_kind or dsa_native.prefill_op_kind(query.device))
     if op is None:
         raise RuntimeError("native prefill precompiled op is unavailable")
+    extra_kw = {}
+    if fp8_cache:
+        extra_kw["k_scale"] = k_scale
+        extra_kw["v_scale"] = v_scale
+    if gate is not None:
+        extra_kw["gate"] = gate
     op(
         query,
         cache,
@@ -138,6 +182,7 @@ def step5_dsa_native_prefill(
         logical_regions,
         scale,
         query_tile,
+        **extra_kw,
     )
 
 
@@ -229,6 +274,14 @@ def step5_dsa_update_verify_op():
     return op
 
 
+def step5_dsa_joint_prepare_update_op():
+    """Return compiled step5_dsa_joint_prepare_update op, or None if unavailable."""
+    op = getattr(torch.ops._ppu_C, "step5_dsa_joint_prepare_update", None)
+    if op is None and _ext_loaded("_C"):
+        op = getattr(torch.ops._ppu_C, "step5_dsa_joint_prepare_update", None)
+    return op
+
+
 def step5_dsa_update_verify(
     key,
     z,
@@ -255,11 +308,53 @@ def step5_dsa_update_verify(
     )
 
 
+def step5_dsa_update_prefill_op():
+    """Return the compiled step5_dsa_update_prefill op, or None if unavailable."""
+    op = getattr(torch.ops._ppu_C, "step5_dsa_update_prefill", None)
+    if op is None and _ext_loaded("_C"):
+        op = getattr(torch.ops._ppu_C, "step5_dsa_update_prefill", None)
+    return op
+
+
+def step5_dsa_update_prefill(
+    key,
+    z,
+    metadata,
+    positions,
+    ring_base,
+    ring_slots,
+    mean,
+    ring,
+    ring_capacity: int,
+) -> None:
+    """Native HGGC CSA prefill summary update and tail-ring writer."""
+    _ext_loaded("_C")
+    torch.ops._ppu_C.step5_dsa_update_prefill(
+        key,
+        z,
+        metadata,
+        positions,
+        ring_base,
+        ring_slots,
+        mean,
+        ring,
+        int(ring_capacity),
+    )
+
+
 def step5_dsa_decode_score_native_op():
     """Return the compiled step5_dsa_decode_score_native op, or None if unavailable."""
     op = getattr(torch.ops._ppu_C, "step5_dsa_decode_score_native", None)
     if op is None and _ext_loaded("_C"):
         op = getattr(torch.ops._ppu_C, "step5_dsa_decode_score_native", None)
+    return op
+
+
+def step5_dsa_decode_score_select_prepare_op():
+    """Return the compiled step5_dsa_decode_score_select_prepare op, or None if unavailable."""
+    op = getattr(torch.ops._ppu_C, "step5_dsa_decode_score_select_prepare", None)
+    if op is None and _ext_loaded("_C"):
+        op = getattr(torch.ops._ppu_C, "step5_dsa_decode_score_select_prepare", None)
     return op
 
 
@@ -333,6 +428,32 @@ def step5_dsa_prefill_score_bucketed_op():
     return op
 
 
+def step5_dsa_pack_summary_pages_h4_op():
+    """Return the compiled step5_dsa_pack_summary_pages_h4 op, or None."""
+    op = getattr(torch.ops._ppu_C, "step5_dsa_pack_summary_pages_h4", None)
+    if op is None and _ext_loaded("_C"):
+        op = getattr(torch.ops._ppu_C, "step5_dsa_pack_summary_pages_h4", None)
+    return op
+
+
+def step5_dsa_pack_summary_pages_h4(
+    mean,
+    block_table,
+    output,
+    regions: int,
+    pages_per_req: int,
+) -> None:
+    """Single-pass HGGC summary packer directly into prefill_h4_kernel layout."""
+    _ext_loaded("_C")
+    torch.ops._ppu_C.step5_dsa_pack_summary_pages_h4(
+        mean,
+        block_table,
+        output,
+        int(regions),
+        int(pages_per_req),
+    )
+
+
 def step5_dsa_prefill_score_native(
     query,
     pages,
@@ -370,6 +491,13 @@ def step5_dsa_fp8_prefill_paged_op():
     """Return the optional compiled paged FP8 prefill op."""
     if _ext_loaded("_C"):
         return getattr(torch.ops._ppu_C, "step5_dsa_fp8_prefill_paged", None)
+    return None
+
+
+def step5_dsa_fp8_prefill_from_paged_op():
+    """Return the optional compiled paged-to-planar FP8 prefill op."""
+    if _ext_loaded("_C"):
+        return getattr(torch.ops._ppu_C, "step5_dsa_fp8_prefill_from_paged", None)
     return None
 
 

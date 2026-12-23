@@ -202,33 +202,36 @@ __device__ __forceinline__ void emit_prepare_1pass(
 template <int kThreads, typename OutT>
 __device__ __forceinline__ void emit_bitmap_ascending(
     SharedState& sh, uint32_t const* bm, OutT* dst, int base_off, int max_emit,
-    int tid, int lane, int warp) {
-  // 544 words = 17 warps. Process in a single pass for 1024t, or 2 passes
-  // (0..511 then 512..543) for 512t.
+    int bm_words, int tid, int lane, int warp) {
+  // Up to 544 words = 17 warps. Process in a single pass for 1024t, or 1-2
+  // passes (0..511 then optional 512..543 when bm_words > 512) for 512t.
   int emitted = 0;
   if constexpr (kThreads == 1024) {
     int wtot = 0;
-    uint32_t const w = (tid < kBitmapWords) ? bm[tid] : 0u;
+    uint32_t const w = (tid < bm_words) ? bm[tid] : 0u;
     int const woff = warp_excl_sum(__popc(w), lane, wtot);
     if (lane == 0 && warp < 17) sh.warp_sum[warp] = wtot;
     __syncthreads();
 
-    if (tid < kBitmapWords) {
+    int const bm_warps = (bm_words + 31) >> 5;
+    if (warp < bm_warps) {
       int const prev =
           warp_sum32((lane < warp && lane < 17) ? sh.warp_sum[lane] : 0);
-      int rank = prev + woff;
-      uint32_t m = w;
-      while (m && rank < max_emit) {
-        int const bit = __ffs(m) - 1;
-        m &= m - 1;
-        dst[base_off + rank] = static_cast<OutT>(tid * 32 + bit);
-        ++rank;
+      if (tid < bm_words) {
+        int rank = prev + woff;
+        uint32_t m = w;
+        while (m && rank < max_emit) {
+          int const bit = __ffs(m) - 1;
+          m &= m - 1;
+          dst[base_off + rank] = static_cast<OutT>(tid * 32 + bit);
+          ++rank;
+        }
       }
     }
     __syncthreads();
   } else {
-    // Pass 1: words 0..511 (16 warps)
-    uint32_t const w0 = bm[tid];
+    // Pass 1: words 0..min(512, bm_words)-1 (up to 16 warps)
+    uint32_t const w0 = (tid < bm_words) ? bm[tid] : 0u;
     int wtot0 = 0;
     int const woff0 = warp_excl_sum(__popc(w0), lane, wtot0);
     if (lane == 0) sh.warp_sum[warp] = wtot0;
@@ -237,7 +240,7 @@ __device__ __forceinline__ void emit_bitmap_ascending(
     int const wv0 = (lane < 16) ? sh.warp_sum[lane] : 0;
     emitted = warp_sum32(wv0);
     int const prev0 = warp_sum32((lane < warp && lane < 16) ? wv0 : 0);
-    {
+    if (w0) {
       int rank = prev0 + woff0;
       uint32_t m = w0;
       while (m && rank < max_emit) {
@@ -247,9 +250,9 @@ __device__ __forceinline__ void emit_bitmap_ascending(
         ++rank;
       }
     }
-    // Pass 2: words 512..543 (1 warp, tid < 32)
-    if (tid < 32 && emitted < max_emit) {
-      uint32_t const w1 = bm[512 + tid];
+    // Pass 2: words 512..bm_words-1 (1 warp, tid < 32), skipped for current <= 16384.
+    if (bm_words > 512 && tid < 32 && emitted < max_emit) {
+      uint32_t const w1 = (512 + tid < bm_words) ? bm[512 + tid] : 0u;
       int wtot1 = 0;
       int const woff1 = warp_excl_sum(__popc(w1), lane, wtot1);
       int rank = emitted + woff1;
@@ -272,7 +275,7 @@ __device__ __forceinline__ void emit_bitmap_ascending(
 template <int kThreads, bool kPrepare>
 __device__ __forceinline__ void streaming_select_fallback(
     SharedState& sh, float const* __restrict__ score_row, int64_t* out_row,
-    int current, int tid, int lane, int warp) {
+    int current, int sort_length, int tid, int lane, int warp) {
   constexpr int kGroups = 4;
 
   auto write_id = [&](int idx, int val) {
@@ -372,13 +375,9 @@ __device__ __forceinline__ void streaming_select_fallback(
 
   int const target_valid = sh.target_valid;
   int const valid_total = sh.valid_total;
-  int const selected_count = min(kTopK, current);
-  int const pad_count = kTopK - selected_count;
+  int const pad_total = kTopK - target_valid;
 
-  if (tid < pad_count) write_id(tid, -1);
-  if (tid < selected_count - target_valid) {
-    write_id(pad_count + target_valid + tid, -1);
-  }
+  if (tid < pad_total) write_id(tid, -1);
 
   if (target_valid > 0) {
     uint32_t const prefix = sh.prefix_value;
@@ -387,7 +386,7 @@ __device__ __forceinline__ void streaming_select_fallback(
     bool const inclusive = all_valid || (need >= sh.threshold_bin_count);
 
     if (tid == 0) {
-      sh.out_base = pad_count;
+      sh.out_base = pad_total;
       sh.eq_base = 0;
     }
     __syncthreads();
@@ -479,7 +478,7 @@ __device__ __forceinline__ void streaming_select_fallback(
     }
   }
 
-  if (tid == 0) write_id(kTopK, current);
+  if (tid == 0) write_id(kTopK, sort_length);
   if constexpr (kPrepare) {
     __syncthreads();
   }
@@ -511,6 +510,8 @@ void step5_dsa_decode_fused_select_kernel(
   int64_t const current_in = query_current[row];
   int const current = static_cast<int>(
       current_in <= 0 ? 0 : min(current_in, int64_t(regions - 1)));
+  int const sort_length = static_cast<int>(
+      current_in <= 0 ? 0 : min(current_in, int64_t(regions)));
 
   float const* score_row = scores + int64_t(row) * regions;
   int64_t* out_row = out_buf + int64_t(row) * kSlots;
@@ -531,6 +532,30 @@ void step5_dsa_decode_fused_select_kernel(
     return;
   }
 
+  // Fast path for short-history rows (current <= kTopK): bypass the 16 KB
+  // radix histogram and emit valid ascending IDs in a single barrier.
+  if constexpr (!kPrepare) {
+    if (current <= kTopK) {
+      bool const ok =
+          (tid < current) && (fast_ordered_key(score_row[tid]) != 0u);
+      unsigned const mask = __ballot_sync(0xffffffffu, ok);
+      if (lane == 0 && warp < 16) sh.warp_sum[warp] = __popc(mask);
+      __syncthreads();
+
+      int const wv = (lane < 16) ? sh.warp_sum[lane] : 0;
+      int const valid_total = warp_sum32(wv);
+      int const prev = warp_sum32((lane < warp && lane < 16) ? wv : 0);
+      int const pad_total = kTopK - valid_total;
+      if (tid < pad_total) out_row[tid] = -1;
+      if (ok) {
+        int const rank = prev + __popc(mask & ((1u << lane) - 1u));
+        out_row[pad_total + rank] = tid;
+      }
+      if (tid == 0) out_row[kTopK] = sort_length;
+      return;
+    }
+  }
+
   // Pre-zero sh.prep_hist so epilogue needs 1 fewer __syncthreads() (used by
   // both Tier 1/2 and Tier 3).
   if constexpr (kPrepare) {
@@ -539,7 +564,7 @@ void step5_dsa_decode_fused_select_kernel(
 
   if (current > kMaxHybridCached) {
     streaming_select_fallback<kThreads, kPrepare>(
-        sh, score_row, out_row, current, tid, lane, warp);
+        sh, score_row, out_row, current, sort_length, tid, lane, warp);
     if constexpr (kPrepare) {
       emit_prepare_1pass<kThreads>(sh, prep, row, tid, lane, warp, out_row);
     }
@@ -599,12 +624,17 @@ void step5_dsa_decode_fused_select_kernel(
       }
     }
   }
+  if (current > kVec4Limit) {
 #pragma unroll
-  for (int t = 0; t < kTailScalars; ++t) {
-    int const pos = kVec4Limit + t * kThreads + tid;
-    uint32_t const k = (pos < current) ? fast_ordered_key(score_row[pos]) : 0u;
-    reg_keys[kVec4Iters * 4 + t] = k;
-    if (k) atomicAdd(&sh.hist[k >> kR0Shift], 1);
+    for (int t = 0; t < kTailScalars; ++t) {
+      int const pos = kVec4Limit + t * kThreads + tid;
+      uint32_t const k = (pos < current) ? fast_ordered_key(score_row[pos]) : 0u;
+      reg_keys[kVec4Iters * 4 + t] = k;
+      if (k) atomicAdd(&sh.hist[k >> kR0Shift], 1);
+    }
+  } else {
+#pragma unroll
+    for (int t = 0; t < kTailScalars; ++t) reg_keys[kVec4Iters * 4 + t] = 0u;
   }
   if constexpr (kThreads == 512) {
     if (has_extra) {
@@ -944,8 +974,9 @@ void step5_dsa_decode_fused_select_kernel(
       } else {
         // Exact O(1) ascending bitmap fallback for > kDirectRankMax identical
         // threshold scores (e.g. all_ties where need == 512).
+        int const bm_words = (current + 31) >> 5;
         uint32_t* eq_bm = reinterpret_cast<uint32_t*>(sh.hist);
-        for (int w = tid; w < kBitmapWords; w += kThreads) eq_bm[w] = 0u;
+        for (int w = tid; w < bm_words; w += kThreads) eq_bm[w] = 0u;
         __syncthreads();
 
         uint32_t m = eq_bits;
@@ -979,26 +1010,25 @@ void step5_dsa_decode_fused_select_kernel(
         __syncthreads();
 
         emit_bitmap_ascending<kThreads, int>(
-            sh, eq_bm, sh.sel_ids, pad_count + sh.sel_cnt, need, tid, lane,
-            warp);
+            sh, eq_bm, sh.sel_ids, pad_count + sh.sel_cnt, need, bm_words, tid,
+            lane, warp);
       }
     }
   }
 
-  if (tid == 0) sh.sel_ids[kTopK] = current;
+  if (tid == 0) sh.sel_ids[kTopK] = sort_length;
   __syncthreads();
 
   if constexpr (kPrepare) {
     emit_prepare_1pass<kThreads>(sh, prep, row, tid, lane, warp, out_row);
   } else {
-    // 3-in-1 path: output must be strictly ascending in out_row[pad_count..].
-    if (tid < pad_count) out_row[tid] = -1;
-    if (tid < selected_count - target_valid) {
-      out_row[pad_count + target_valid + tid] = -1;
-    }
+    // 3-in-1 path: output must be strictly ascending: [-1 pad] + valid IDs.
+    int const pad_total = kTopK - target_valid;
+    if (tid < pad_total) out_row[tid] = -1;
     if (target_valid > 0) {
+      int const bm_words = (current + 31) >> 5;
       uint32_t* sel_bm = reinterpret_cast<uint32_t*>(sh.hist);
-      for (int w = tid; w < kBitmapWords; w += kThreads) sel_bm[w] = 0u;
+      for (int w = tid; w < bm_words; w += kThreads) sel_bm[w] = 0u;
       __syncthreads();
 
       if (tid < target_valid) {
@@ -1010,9 +1040,10 @@ void step5_dsa_decode_fused_select_kernel(
       __syncthreads();
 
       emit_bitmap_ascending<kThreads, int64_t>(
-          sh, sel_bm, out_row, pad_count, target_valid, tid, lane, warp);
+          sh, sel_bm, out_row, pad_total, target_valid, bm_words, tid, lane,
+          warp);
     }
-    if (tid == 0) out_row[kTopK] = current;
+    if (tid == 0) out_row[kTopK] = sort_length;
   }
 }
 
@@ -1052,8 +1083,8 @@ void step5_dsa_decode_fused_select(torch::Tensor const& scores,
               "scores must be contiguous float32 [rows,1,regions]");
   TORCH_CHECK((reinterpret_cast<uintptr_t>(scores.data_ptr<float>()) & 15) ==
                       0 &&
-                  (scores.size(2) % 4) == 0,
-              "scores must be 16-byte aligned with regions divisible by 4");
+                  scores.size(2) > 0 && (scores.size(2) % 4) == 0,
+              "scores must be 16-byte aligned with regions > 0 and divisible by 4");
   TORCH_CHECK(query_current.scalar_type() == torch::kInt64 &&
                   query_current.dim() == 1 &&
                   query_current.size(0) == scores.size(0) &&

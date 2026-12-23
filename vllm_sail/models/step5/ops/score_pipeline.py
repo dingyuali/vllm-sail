@@ -306,6 +306,9 @@ class LayerScoreContext:
         self.groups, self.mode = groups, envs.VLLM_SAIL_STEP5_DSA_SCORES
         self.plan = self.runtime = self.runtime_key = self.contract = None
         self.packed = self.pack_key = self.scores = None
+        self._direct_pack_fallback = None
+        self._direct_h4_tensor = None
+        self._legacy_packed = None
         self.group, self.cursor = -1, 0
         self.rejected = None
 
@@ -344,6 +347,9 @@ class LayerScoreContext:
                 return self.reject("runtime")
             self.plan = self.contract = None
             self.packed = self.pack_key = None
+            self._direct_pack_fallback = None
+            self._direct_h4_tensor = None
+            self._legacy_packed = None
         reason, contract = layer_contract(
             metadata,
             runtime,
@@ -367,6 +373,62 @@ class LayerScoreContext:
         )
         self.group, self.cursor = group, 0
         return True
+
+    def _can_direct_pack_h4(self, mean, table, regions):
+        if (
+            self.contract is None
+            or self.weights is None
+            or self.mode != "v2"
+            or self.groups != 1
+            or regions <= 512
+            or regions > 8192
+        ):
+            return False
+        import torch
+
+        from vllm_sail import _custom_ops
+
+        if (
+            mean.dtype != torch.uint8
+            or self.query.dtype != torch.float8_e4m3fn
+            or tuple(torch.cuda.get_device_capability(mean.device)) != (8, 9)
+            or (mean.stride(0) & 15) != 0
+            or (mean.data_ptr() & 15) != 0
+        ):
+            return False
+        starts = self.contract[0]
+        rows = starts[-1]
+        paired = self.runtime[8] is not None
+        heads = 4 if paired else self.query.shape[2]
+        if (
+            rows < 4096
+            or heads != 4
+            or self.query.stride(2) != 256
+            or self.query.stride(0) < 1024
+            or self.query.stride(0) % 16 != 0
+            or self.query.data_ptr() % 16 != 0
+            or self.weights.stride(2) != 1
+            or self.weights.stride(0) < 4
+            or self.weights.stride(0) % 4 != 0
+            or self.weights.data_ptr() % 16 != 0
+            or not any(b - a >= 16 for a, b in zip(starts, starts[1:], strict=False))
+        ):
+            return False
+        return (
+            _custom_ops.step5_dsa_prefill_score_native_op() is not None
+            and _custom_ops.step5_dsa_pack_summary_pages_h4_op() is not None
+        )
+
+    def materialize_legacy_packed(self):
+        if self._legacy_packed is not None:
+            return self._legacy_packed
+        if self._direct_pack_fallback is None:
+            return None
+        original, adapter, mean, table, regions = self._direct_pack_fallback
+        self._direct_pack_fallback = None
+        self._legacy_packed = original(adapter, mean, table, regions)
+        self.packed = self._legacy_packed
+        return self._legacy_packed
 
     def pack(self, original, adapter, mean, table, regions):
         if self.rejected is not None or adapter is not self.adapter:
@@ -410,6 +472,26 @@ class LayerScoreContext:
             self.reject("summary_changed")
             return original(adapter, mean, table, regions)
         if self.packed is None:
+            if self._can_direct_pack_h4(mean, table, regions):
+                from vllm_sail import _custom_ops
+
+                pages = ((regions + 127) // 128) * 4
+                packed_h4 = torch.empty(
+                    (table.shape[0] * pages, 8192),
+                    device=mean.device,
+                    dtype=torch.uint8,
+                )
+                _custom_ops.step5_dsa_pack_summary_pages_h4(
+                    mean, table, packed_h4, regions, pages
+                )
+                self.packed = (packed_h4, pages)
+                self._direct_h4_tensor = packed_h4
+                self._legacy_packed = None
+                self._direct_pack_fallback = (original, adapter, mean, table, regions)
+                self.pack_key = key
+                _STATS["layer_packs"] += 1
+                _STATS["layer_direct_h4_packs"] += 1
+                return self.packed
             self.packed = original(adapter, mean, table, regions)
             self.pack_key = key
             _STATS["layer_packs"] += 1
@@ -530,13 +612,18 @@ class LayerScoreContext:
             return None
         import torch
 
+        direct_h4 = self._direct_pack_fallback is not None
+        expected_shape = (
+            (len(starts[:-1]) * pages, 8192)
+            if direct_h4
+            else (len(starts[:-1]) * pages, 32, 1, 256 + 4 // packed.element_size())
+        )
         if (
             pages != ((regions + 127) // 128) * 4
             or packed.dtype
             != (torch.float16 if self.query.dtype == torch.float16 else torch.uint8)
             or packed.device != self.query.device
-            or packed.shape
-            != (len(starts[:-1]) * pages, 32, 1, 256 + 4 // packed.element_size())
+            or packed.shape != expected_shape
             or not packed.is_contiguous()
         ):
             self.reject("packed_contract")
@@ -580,6 +667,15 @@ class LayerScoreContext:
                 from vllm_sail.models.step5.ops.soft_fp8 import paged_mqa_logits_sm90
 
             rows, heads = plan.rows, plan.heads
+            if direct_h4:
+                from vllm_sail import _custom_ops
+
+                if not (
+                    plan.compact
+                    and plan.unit_scales_h4
+                    and _custom_ops.step5_dsa_prefill_score_native_op() is not None
+                ):
+                    packed, pages = self.materialize_legacy_packed()
             self.scores = self._bucket_scores(plan, packed, pages)
             if self.scores is not None:
                 _STATS["layer_launches"] += 1
@@ -638,6 +734,7 @@ class LayerScoreContext:
         self.impl = self.metadata = self.adapter = self.query = self.weights = None
         self.plan = self.runtime = self.runtime_key = self.contract = None
         self.packed = self.pack_key = self.scores = None
+        self._direct_pack_fallback = None
 
 
 @contextmanager
@@ -1138,6 +1235,8 @@ def wrap_packed_logits(original, platform=None):
             )
             if result is not None:
                 return result
+            if c._direct_h4_tensor is not None and packed is c._direct_h4_tensor:
+                packed, pages = c.materialize_legacy_packed()
         selected_platform = platform
         if compact_enabled() and selected_platform is None:
             from vllm.platforms import current_platform
@@ -1159,6 +1258,12 @@ def wrap_packed_logits(original, platform=None):
             )
             if result is not None:
                 return result
+            if (
+                c is not None
+                and c._direct_h4_tensor is not None
+                and packed is c._direct_h4_tensor
+            ):
+                packed, pages = c.materialize_legacy_packed()
         return original(
             self, query, weights, packed, pages, requests, lengths, regions, **kwargs
         )

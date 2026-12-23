@@ -1071,9 +1071,17 @@ class DirectScoresLaunch(ByteFP8Launch):
                 grid == (3, 32)
                 and len(args) == 30
                 and args[25:30] == (8, 128, 3, 1, 1)
-                and 16 <= args[21] <= 128
-                and args[21] % 8 == 0
-                and args[22] <= args[21] * 512
+                and (
+                    (
+                        envs.VLLM_SAIL_STEP5_DSA_COMPACT_SUMMARY
+                        and (args[21], args[22]) == (8, 2048)
+                    )
+                    or (
+                        16 <= args[21] <= 128
+                        and args[21] % 8 == 0
+                        and args[22] <= args[21] * 512
+                    )
+                )
                 and 8192 <= args[23] <= 131072
                 and kwargs.get("num_warps", 4) == 4
                 and isinstance(args[0], torch.Tensor)
@@ -1085,7 +1093,8 @@ class DirectScoresLaunch(ByteFP8Launch):
                 and current_platform.has_device_capability(89)
             ):
                 # The fourth worker shortens each CTA's traversal for the
-                # measured 32-request dense-summary layout.
+                # measured 32-request dense-summary layouts, including B64
+                # with layer-contiguous K summaries.
                 tuned = ByteFP8Launch.__getitem__(self, (4, 32))
                 args = (*args[:27], 4, *args[28:])
                 return self._submit(tuned, args, kwargs, "direct_baseline")

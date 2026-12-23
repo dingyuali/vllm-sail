@@ -439,6 +439,20 @@ implementation. SM89 resident/MTP implementations and tuning are unchanged,
 and the default remains `v0`. Synthetic device-operator acceptance does not
 establish model accuracy or serving throughput.
 
+`VLLM_SAIL_STEP5_DSA_COMPACT_SUMMARY=1` places each Step-5 DSA layer's K
+summaries consecutively by block ID for a local BLNHC KV cache. The main
+attention pages remain block-interleaved. The default is off. KV connectors,
+offload, and nonzero or dense prefix-cache retention use the original placement
+even when this option is enabled. Compact placement with KV connectors and
+offload is future work.
+The original placement is also used if compacting would increase the bytes per
+block or if overlaid main KV views at the same address have different logical
+page sizes, preserving cache capacity and copy-on-write correctness.
+On supported PPU decode shapes, this option also enables the compact-layout
+4-worker B64 direct score launch and BF16 SWA tuning (5-way split, scaled
+offsets, and small-Q2 dispatch). Single-query FP8/BF16 DSA prepared decode is
+enabled automatically when supported by the compiled PPU kernels.
+
 ```bash
 export VLLM_SAIL_STEP5_DSA_SCORES=v3       # chunked prefill with grouped H4
 export VLLM_SAIL_STEP5_DSA_SCORE_DECODE=v1 # resident decode; v2 selects guarded MTP
